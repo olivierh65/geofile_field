@@ -1,0 +1,21 @@
+view geofile traces:
+  title: 'View Geofile traces'
+  description: 'View geographic traces in Geofile maps.'
+'add geofile traces':
+  title: 'Add Geofile traces'
+  description: 'Import new geographic traces.'
+'edit geofile traces':
+  title: 'Edit Geofile traces'
+  description: 'Edit geographic traces geometry and style.'
+'save geofile traces':
+  title: 'Save Geofile traces'
+  description: 'Save edited geographic traces (creates a new revision).'
+'delete geofile traces':
+  title: 'Delete Geofile traces'
+  description: 'Delete geographic traces.'
+'download geofile source':
+  title: 'Download Geofile source file'
+  description: 'Download the original archived source file of a trace.'
+'browse geofile catalog':
+  title: 'Browse Geofile catalog'
+  description: 'List all traces across maps (phase 2). Refused by default.'

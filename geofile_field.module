@@ -1,0 +1,18 @@
+<?php
+
+/**
+ * @file
+ * Main module file for geofile_field.
+ */
+
+use Drupal\Core\Routing\RouteMatchInterface;
+
+/**
+ * Implements hook_help().
+ */
+function geofile_field_help($route_name, RouteMatchInterface $route_match) {
+  switch ($route_name) {
+    case 'geofile_field.overview':
+      return '<p>' . t('This module provides functionality to manage geospatial traces and background layers in Drupal.') . '</p>';
+  }
+}

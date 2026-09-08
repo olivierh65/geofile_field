@@ -1,0 +1,23 @@
+/* Widget "Traces grouped by source file" (node back-office form). */
+.geofile-traces-by-file details {
+  margin-bottom: 0.5em;
+}
+.geofile-traces-by-file .geofile-traces-bulk {
+  margin: 0.3em 0 0.6em;
+}
+.geofile-traces-by-file .geofile-traces-bulk .button {
+  margin-right: 0.4em;
+}
+.geofile-traces-by-file .form-type-checkbox {
+  margin: 0.4em 0;
+}
+.geofile-traces-by-file ul.geofile-trace-attrs {
+  margin: 0.2em 0 0.4em 1.2em;
+  font-size: 0.85em;
+  color: #555;
+  columns: 2;
+  column-gap: 2em;
+}
+.geofile-traces-by-file ul.geofile-trace-attrs li {
+  break-inside: avoid;
+}

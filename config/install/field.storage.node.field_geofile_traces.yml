@@ -1,0 +1,23 @@
+uuid: 1a2b3c4d-0000-4000-8000-000000000001
+langcode: en
+status: true
+dependencies:
+  module:
+    - geofile_field
+    - node
+id: node.field_geofile_traces
+field_name: field_geofile_traces
+entity_type: node
+type: entity_reference
+label: 'Geofile traces'
+description: 'Traces attached to this map. Nodes reference traces by ID only; latest revision is always served by default.'
+required: false
+translatable: false
+default_value: {  }
+default_value_callback: ''
+settings:
+  target_type: geofile_trace
+handler: 'default:geofile_trace'
+handler_settings: {  }
+field_type: entity_reference
+cardinality: -1

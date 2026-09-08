@@ -1,0 +1,133 @@
+geofile_field.import:
+  path: '/admin/content/geofile-import'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeoJsonImportForm'
+    _title: 'Import GeoJSON traces'
+  requirements:
+    _permission: 'add geofile traces'
+
+geofile_field.traces:
+  path: '/leaflet-edit/traces/{node}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::traces'
+    _title: 'Geofile traces (GeoJSON)'
+  methods: [GET]
+  requirements:
+    node: '\d+'
+    _permission: 'view geofile traces'
+    _entity_access: 'node.view'
+  options:
+    parameters:
+      node:
+        type: entity:node
+    no_cache: 'TRUE'
+
+geofile_field.background:
+  path: '/leaflet-edit/background/{node}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::background'
+    _title: 'Geofile background (GeoJSON)'
+  methods: [GET]
+  requirements:
+    node: '\d+'
+    _permission: 'view geofile traces'
+    _entity_access: 'node.view'
+  options:
+    parameters:
+      node:
+        type: entity:node
+    no_cache: 'TRUE'
+
+geofile_field.files:
+  path: '/leaflet-edit/files/{node}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::files'
+    _title: 'Geofile source files'
+  methods: [GET]
+  requirements:
+    node: '\d+'
+    _permission: 'view geofile traces'
+    _entity_access: 'node.view'
+  options:
+    parameters:
+      node:
+        type: entity:node
+    no_cache: 'TRUE'
+
+geofile_field.file_traces:
+  path: '/leaflet-edit/files/{node}/{file}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::fileTraces'
+    _title: 'Geofile file traces'
+  methods: [GET]
+  requirements:
+    node: '\d+'
+    file: '\d+'
+    _permission: 'view geofile traces'
+    _entity_access: 'node.view'
+  options:
+    parameters:
+      node:
+        type: entity:node
+    no_cache: 'TRUE'
+
+geofile_field.trace_update:
+  path: '/leaflet-edit/trace/{trace}/update'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::updateTrace'
+    _title: 'Update Geofile trace (label + style)'
+  methods: [POST]
+  requirements:
+    trace: '\d+'
+    _permission: 'save geofile traces'
+    _csrf_token: 'TRUE'
+  options:
+    no_cache: 'TRUE'
+
+geofile_field.source:
+  path: '/leaflet-edit/source/{trace}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::source'
+    _title: 'Geofile source file'
+  methods: [GET]
+  requirements:
+    trace: '\d+'
+    _permission: 'download geofile source'
+  options:
+    no_cache: 'TRUE'
+
+geofile_field.trace_save:
+  path: '/leaflet-edit/trace/{trace}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::saveTrace'
+    _title: 'Save Geofile trace'
+  methods: [POST]
+  requirements:
+    trace: '\d+'
+    _permission: 'save geofile traces'
+    _csrf_token: 'TRUE'
+  options:
+    no_cache: 'TRUE'
+
+geofile_field.trace_create:
+  path: '/leaflet-edit/trace'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::createTrace'
+    _title: 'Create Geofile trace'
+  methods: [POST]
+  requirements:
+    _permission: 'save geofile traces'
+    _csrf_token: 'TRUE'
+  options:
+    no_cache: 'TRUE'
+
+geofile_field.csrf_token:
+  path: '/leaflet-edit/csrf-token'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceController::csrfToken'
+    _title: 'Geofile CSRF token'
+  methods: [GET]
+  requirements:
+    _permission: 'view geofile traces'
+  options:
+    no_cache: 'TRUE'

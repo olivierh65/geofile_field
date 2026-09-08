@@ -1,0 +1,8 @@
+services:
+  geofile_field.importer:
+    class: Drupal\geofile_field\Service\GeofileImporter
+    arguments:
+      - '@entity_type.manager'
+      - '@file.repository'
+      - '@file_system'
+      - '@geofield.geophp'

@@ -1,0 +1,10 @@
+traces_by_file:
+  version: 1.x
+  css:
+    component:
+      css/geofile-traces-by-file.css: {}
+  js:
+    js/geofile-traces-by-file.js: {}
+  dependencies:
+    - core/drupal
+    - core/once

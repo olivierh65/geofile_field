@@ -1,0 +1,10 @@
+name: 'Geofile Field'
+type: module
+description: 'Stores geographic traces (GeoJSON/GPX/KML) as revisionable entities with materialized bbox. Replaces geojsonfile_field.'
+core_version_requirement: ^10.2
+package: 'Custom'
+dependencies:
+  - drupal:node
+  - drupal:file
+  - drupal:user
+  - geofield:geofield

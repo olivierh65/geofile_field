@@ -1,0 +1,6 @@
+geofile_field.import:
+  title: 'Import GeoJSON traces'
+  description: 'Import a GeoJSON FeatureCollection into Geofile trace entities.'
+  parent: system.admin_content
+  route_name: geofile_field.import
+  weight: 50

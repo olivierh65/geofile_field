@@ -1,0 +1,7 @@
+field.widget.settings.geofile_traces_by_file:
+  type: mapping
+  label: 'Traces grouped by source file widget settings'
+  mapping:
+    show_attributes:
+      type: boolean
+      label: 'Show trace attributes under each checkbox'

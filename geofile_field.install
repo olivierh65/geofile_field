@@ -1,0 +1,84 @@
+<?php
+
+/**
+ * @file
+ * Install, update and uninstall functions for the Geofile Field module.
+ */
+
+declare(strict_types=1);
+
+/**
+ * Replaces the tags widget with one textfield per trace.
+ *
+ * The "Autocomplete (Tags style)" widget concatenates the labels of ALL
+ * referenced traces into a single textfield capped with #maxlength 1024
+ * (see EntityReferenceAutocompleteWidget::formElement()). Map nodes
+ * routinely reference dozens of traces, so the concatenated string exceeds
+ * 1024 characters and ANY node save fails with "@name cannot be longer
+ * than 1024 characters". The plain "Autocomplete" widget renders one
+ * textfield per delta, each holding a single label, so it scales to any
+ * number of attached traces.
+ */
+function geofile_field_update_10001(): string {
+  _geofile_field_ensure_traces_widget();
+  return (string) t('field_geofile_traces widget switched to Autocomplete (one textfield per trace).');
+}
+
+/**
+ * Ensures field_geofile_traces uses the per-delta autocomplete widget.
+ *
+ * Idempotent: only the tags widget is replaced, any other configuration
+ * is left untouched.
+ */
+function _geofile_field_ensure_traces_widget(): void {
+  _geofile_field_set_traces_widget('entity_reference_autocomplete_tags', 'entity_reference_autocomplete', [
+    'match_operator' => 'CONTAINS',
+    'match_limit' => 10,
+    'size' => 60,
+    'placeholder' => '',
+  ]);
+}
+
+/**
+ * Switches to the grouped-by-file widget with per-trace attributes.
+ */
+function geofile_field_update_10002(): string {
+  _geofile_field_set_traces_widget(NULL, 'geofile_traces_by_file', [
+    'show_attributes' => TRUE,
+  ]);
+  return (string) t('field_geofile_traces widget switched to traces grouped by source file, with per-trace attributes.');
+}
+
+/**
+ * Sets the field_geofile_traces widget on the map node form.
+ *
+ * @param string|null $fromType
+ *   Only replace this widget type (NULL = replace anything different from
+ *   the target). Idempotent.
+ * @param string $toType
+ *   The widget plugin ID to set.
+ * @param array $defaults
+ *   Default widget settings (existing settings are kept when present).
+ */
+function _geofile_field_set_traces_widget(?string $fromType, string $toType, array $defaults = []): void {
+  $display = \Drupal::entityTypeManager()
+    ->getStorage('entity_form_display')
+    ->load('node.leaflet_map_editor.default');
+  if (!$display) {
+    return;
+  }
+  $component = $display->getComponent('field_geofile_traces');
+  if (!$component) {
+    return;
+  }
+  $current = $component['type'] ?? '';
+  if ($current === $toType || ($fromType !== NULL && $current !== $fromType)) {
+    return;
+  }
+  $display->setComponent('field_geofile_traces', [
+    'type' => $toType,
+    'weight' => $component['weight'] ?? 122,
+    'region' => $component['region'] ?? 'content',
+    'settings' => ($component['settings'] ?? []) + $defaults,
+  ])->save();
+}
