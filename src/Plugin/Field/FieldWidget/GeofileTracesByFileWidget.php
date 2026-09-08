@@ -171,8 +171,10 @@ class GeofileTracesByFileWidget extends WidgetBase {
         '@selected' => $selectedInGroup,
         '@total' => count($group['traces']),
       ]);
-      // Open groups that already contain selected traces.
-      $element[$detailsKey]['#open'] = $selectedInGroup > 0;
+      // Always rendered closed for readability: maps routinely reference
+      // dozens of traces and open groups push the map settings far down
+      // the node form. The title already shows the selected/total count.
+      $element[$detailsKey]['#open'] = FALSE;
     }
 
     return $element;

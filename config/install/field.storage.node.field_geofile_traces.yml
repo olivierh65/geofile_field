@@ -20,4 +20,9 @@ settings:
 handler: 'default:geofile_trace'
 handler_settings: {  }
 field_type: entity_reference
+module: core
+locked: false
 cardinality: -1
+indexes: {  }
+persist_with_no_fields: false
+custom_storage: false

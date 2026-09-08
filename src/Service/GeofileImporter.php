@@ -73,6 +73,76 @@ class GeofileImporter {
   }
 
   /**
+   * Maximum features imported synchronously (inline node-form import).
+   *
+   * Larger files must go through the dedicated Batch import form
+   * (GeoJsonImportForm), which chunks the work across requests. Point
+   * layers easily reach four digits, hence this (memory-safe, streaming)
+   * budget; importAll() additionally lifts the PHP time limit on a best
+   * effort basis.
+   */
+  public const SYNC_IMPORT_MAX = 2000;
+
+  /**
+   * Imports every feature of a file synchronously, without touching a node.
+   *
+   * Used by the inline node-form import: traces are created immediately
+   * (they join the shared trace library) and the caller attaches the
+   * returned IDs to its own entity. Files exceeding SYNC_IMPORT_MAX
+   * features are refused (use the Batch import form instead).
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   Source GeoJSON file (FeatureCollection).
+   * @param string $kind
+   *   GeofileTrace::KIND_TRACE or KIND_BACKGROUND.
+   * @param array $styleDefaults
+   *   Default Leaflet style applied when a feature has none.
+   *
+   * @return array{imported: int, skipped: int, trace_ids: int[]}
+   *   Import outcome.
+   *
+   * @throws \RuntimeException
+   *   If the file holds no feature or exceeds SYNC_IMPORT_MAX features.
+   */
+  public function importAll(File $file, string $kind, array $styleDefaults = []): array {
+    $info = $this->inspect($file);
+    $total = (int) ($info['count'] ?? 0);
+    if ($total > self::SYNC_IMPORT_MAX) {
+      throw new \RuntimeException(sprintf('File holds %d features (inline limit: %d). Use the dedicated import form.', $total, self::SYNC_IMPORT_MAX));
+    }
+    // Best effort: thousands of revisioned saves need room. Silenced for
+    // hosts forbidding it (the Batch form remains the fallback).
+    if (function_exists('set_time_limit')) {
+      @set_time_limit(300);
+    }
+    $handle = GeoJsonStreamReader::open($file->getFileUri());
+    $imported = 0;
+    $skipped = 0;
+    $traceIds = [];
+    try {
+      foreach (GeoJsonStreamReader::readFeatures($handle) as $feature) {
+        $trace = $this->createTrace($feature, $file, $kind, $styleDefaults);
+        if ($trace !== NULL) {
+          $traceIds[] = (int) $trace->id();
+          $imported++;
+        }
+        else {
+          $skipped++;
+        }
+        unset($feature, $trace);
+      }
+    }
+    finally {
+      fclose($handle);
+    }
+    return [
+      'imported' => $imported,
+      'skipped' => $skipped,
+      'trace_ids' => $traceIds,
+    ];
+  }
+
+  /**
    * Imports a range of features from a file.
    *
    * Designed for Batch API: each call processes $limit features starting
