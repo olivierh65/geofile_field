@@ -9,6 +9,8 @@ use Drupal\Core\File\FileSystemInterface;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
 use Drupal\file\Entity\File;
 use Drupal\file\FileRepositoryInterface;
+use Drupal\file\FileUsage\FileUsageInterface;
+use Drupal\geofile_field\Crs\GeofileProjection;
 use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\GeoJsonStreamReader;
 use Drupal\geofield\GeoPHP\GeoPHPInterface;
@@ -36,7 +38,26 @@ class GeofileImporter {
     protected FileRepositoryInterface $fileRepository,
     protected FileSystemInterface $fileSystem,
     protected GeoPHPInterface $geoPhp,
+    protected FileUsageInterface $fileUsage,
   ) {}
+
+  /**
+   * Detects the canonical CRS of a GeoJSON file.
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   Source GeoJSON file (FeatureCollection).
+   *
+   * @return string
+   *   Canonical name (e.g. 'EPSG:4326', 'EPSG:2154').
+   *
+   * @throws \RuntimeException
+   *   If the CRS is declared but unsupported (import must be refused:
+   *   storing native coordinates as lon/lat would misplace every trace).
+   */
+  public function detectFileCrs(File $file): string {
+    $raw = GeoJsonStreamReader::detectCrs($file->getFileUri());
+    return GeofileProjection::canonicalName(GeofileProjection::normalize($raw));
+  }
 
   /**
    * Validates an uploaded file without loading it fully in memory.
@@ -44,11 +65,12 @@ class GeofileImporter {
    * @param \Drupal\file\Entity\File $file
    *   The uploaded file entity.
    *
-   * @return array{count: int, types: array<string, int>}
-   *   Feature count and geometry type histogram.
+   * @return array{count: int, types: array<string, int>, crs: string, crs_raw: string|null}
+   *   Feature count, geometry type histogram and detected CRS.
    *
    * @throws \RuntimeException
-   *   If the file is not a readable FeatureCollection.
+   *   If the file is not a readable FeatureCollection or declares an
+   *   unsupported CRS.
    */
   public function inspect(File $file): array {
     $uri = $file->getFileUri();
@@ -56,10 +78,39 @@ class GeofileImporter {
     try {
       $count = 0;
       $types = [];
+      $attrStats = [];
       foreach (GeoJsonStreamReader::readFeatures($handle) as $feature) {
         $count++;
         $geomType = $feature['geometry']['type'] ?? '?';
         $types[$geomType] = ($types[$geomType] ?? 0) + 1;
+        $props = (isset($feature['properties']) && is_array($feature['properties'])) ? $feature['properties'] : [];
+        foreach ($props as $key => $val) {
+          $key = (string) $key;
+          if (!isset($attrStats[$key])) {
+            $attrStats[$key] = ['distinct' => [], 'total' => 0, 'nulls' => 0, 'truncated' => FALSE];
+          }
+          $stat = &$attrStats[$key];
+          $stat['total']++;
+          if ($val === NULL) {
+            $stat['nulls']++;
+            unset($stat);
+            continue;
+          }
+          $vkey = is_scalar($val) ? (string) $val : '(non-scalaire)';
+          if (strlen($vkey) > 120) {
+            $vkey = substr($vkey, 0, 120) . '…';
+          }
+          if (isset($stat['distinct'][$vkey])) {
+            $stat['distinct'][$vkey]++;
+          }
+          elseif (count($stat['distinct']) < self::ATTR_DISTINCT_MAX) {
+            $stat['distinct'][$vkey] = 1;
+          }
+          else {
+            $stat['truncated'] = TRUE;
+          }
+          unset($stat);
+        }
         unset($feature);
       }
     }
@@ -69,8 +120,163 @@ class GeofileImporter {
     if ($count === 0) {
       throw new \RuntimeException('No features found in this GeoJSON file.');
     }
-    return ['count' => $count, 'types' => $types];
+    foreach ($attrStats as &$stat) {
+      arsort($stat['distinct']);
+    }
+    unset($stat);
+    // CRS refusé tôt si non supporté (aucun stockage natif silencieux).
+    $crs_raw = GeoJsonStreamReader::detectCrs($uri);
+    $crs = GeofileProjection::canonicalName(GeofileProjection::normalize($crs_raw));
+    return ['count' => $count, 'types' => $types, 'crs' => $crs, 'crs_raw' => $crs_raw, 'attrs' => $attrStats];
   }
+
+  /**
+   * Normalise des options d'import (style / label / filtre par attributs).
+   *
+   * @param array $options
+   *   Options brutes (formulaire ou appel direct).
+   *
+   * @return array
+   *   Options normalisées : style_attr (string), styles (array
+   *   valeur-string => ['color','weight','dashArray','label']),
+   *   default_style (array), label_attrs (string[]), label_sep (string),
+   *   filter_attr (string), filter_values (string[]).
+   */
+  public static function normalizeImportOptions(array $options): array {
+    $styles = [];
+    foreach (($options['styles'] ?? []) as $val => $style) {
+      if (!is_array($style)) {
+        continue;
+      }
+      $entry = self::normalizeStyleEntry($style);
+      if (isset($style['label']) && is_string($style['label']) && trim($style['label']) !== '') {
+        $entry['label'] = mb_substr(trim($style['label']), 0, 255);
+      }
+      if ($entry !== []) {
+        $styles[(string) $val] = $entry;
+      }
+    }
+    $default = [];
+    if (isset($options['default_style']) && is_array($options['default_style'])) {
+      $default = self::normalizeStyleEntry($options['default_style']);
+    }
+    $label_attrs = [];
+    foreach ((array) ($options['label_attrs'] ?? []) as $attr) {
+      $attr = trim((string) $attr);
+      if ($attr !== '') {
+        $label_attrs[] = $attr;
+      }
+    }
+    $filter_values = [];
+    foreach ((array) ($options['filter_values'] ?? []) as $val) {
+      $filter_values[] = (string) $val;
+    }
+    return [
+      'style_attr' => trim((string) ($options['style_attr'] ?? '')),
+      'styles' => $styles,
+      'default_style' => $default,
+      'label_attrs' => array_values(array_unique($label_attrs)),
+      'label_sep' => (string) ($options['label_sep'] ?? ' '),
+      'filter_attr' => trim((string) ($options['filter_attr'] ?? '')),
+      'filter_values' => array_values(array_unique($filter_values)),
+    ];
+  }
+
+  /**
+   * Normalise une entrée de style (couleur, largeur, type de trait).
+   *
+   * @param array $style
+   *   Entrée brute (color, weight, dash).
+   *
+   * @return array
+   *   Style Leaflet (color, weight, dashArray si non plein).
+   */
+  public static function normalizeStyleEntry(array $style): array {
+    $entry = [];
+    if (isset($style['color']) && is_string($style['color']) && preg_match('/^#[0-9a-fA-F]{6}$/', $style['color'])) {
+      $entry['color'] = strtoupper($style['color']);
+    }
+    if (isset($style['weight']) && is_numeric($style['weight'])) {
+      $entry['weight'] = max(1, min(20, (int) $style['weight']));
+    }
+    // Type de trait : motif dashArray Leaflet ('' = plein, pas de clé).
+    if (isset($style['dash']) && is_string($style['dash']) && preg_match('/^\d+(,\d+)+$/', $style['dash'])) {
+      $entry['dashArray'] = $style['dash'];
+    }
+    return $entry;
+  }
+
+  /**
+   * Construit le label d'une entité depuis les attributs configurés.
+   *
+   * Priorité : libellé saisi pour la valeur de l'attribut de style, puis
+   * concaténation des attributs de label (vides ignorés), puis extraction
+   * historique.
+   */
+  protected function buildLabel(array $props, array $options): string {
+    if ($options['style_attr'] !== '' && array_key_exists($options['style_attr'], $props) && $props[$options['style_attr']] !== NULL) {
+      $key = (string) $props[$options['style_attr']];
+      $forced = $options['styles'][$key]['label'] ?? NULL;
+      if (is_string($forced) && trim($forced) !== '') {
+        return mb_substr(trim($forced), 0, 255);
+      }
+    }
+    $parts = [];
+    foreach ($options['label_attrs'] as $attr) {
+      if (!array_key_exists($attr, $props)) {
+        continue;
+      }
+      $val = $props[$attr];
+      if ($val === NULL) {
+        continue;
+      }
+      $text = is_scalar($val) ? trim((string) $val) : '';
+      if ($text !== '') {
+        $parts[] = $text;
+      }
+    }
+    if ($parts !== []) {
+      return mb_substr(implode($options['label_sep'], $parts), 0, 255);
+    }
+    return $this->extractLabel($props);
+  }
+
+  /**
+   * Teste le filtre d'import (attribut == valeurs retenues).
+   *
+   * @return bool
+   *   FALSE quand l'entité doit être ignorée (comptée "skipped").
+   */
+  protected function passesFilter(array $props, array $options): bool {
+    if ($options['filter_attr'] === '' || $options['filter_values'] === []) {
+      return TRUE;
+    }
+    if (!array_key_exists($options['filter_attr'], $props) || $props[$options['filter_attr']] === NULL) {
+      return FALSE;
+    }
+    return in_array((string) $props[$options['filter_attr']], $options['filter_values'], TRUE);
+  }
+
+  /**
+   * Résout le style d'une entité (valeur d'attribut puis défaut).
+   */
+  protected function resolveImportStyle(array $props, array $options, array $styleDefaults): array {
+    if ($options['style_attr'] !== '' && array_key_exists($options['style_attr'], $props) && $props[$options['style_attr']] !== NULL) {
+      $key = (string) $props[$options['style_attr']];
+      if (isset($options['styles'][$key])) {
+        return $options['styles'][$key];
+      }
+    }
+    if ($options['default_style'] !== []) {
+      return $options['default_style'];
+    }
+    return $styleDefaults;
+  }
+
+  /**
+   * Maximum distinct values kept per attribute in inspect().
+   */
+  public const ATTR_DISTINCT_MAX = 100;
 
   /**
    * Maximum features imported synchronously (inline node-form import).
@@ -97,19 +303,28 @@ class GeofileImporter {
    *   GeofileTrace::KIND_TRACE or KIND_BACKGROUND.
    * @param array $styleDefaults
    *   Default Leaflet style applied when a feature has none.
+   * @param string|null $crs
+   *   Canonical CRS (e.g. 'EPSG:2154') or raw declared name. NULL = detect
+   *   from the file header. Geometries are reprojected to EPSG:4326.
+   * @param array $options
+   *   Import options (see normalizeImportOptions()): style_attr + styles +
+   *   default_style, label_attrs + label_sep, filter_attr + filter_values.
    *
    * @return array{imported: int, skipped: int, trace_ids: int[]}
    *   Import outcome.
    *
    * @throws \RuntimeException
-   *   If the file holds no feature or exceeds SYNC_IMPORT_MAX features.
+   *   If the file holds no feature, exceeds SYNC_IMPORT_MAX features or
+   *   declares an unsupported CRS.
    */
-  public function importAll(File $file, string $kind, array $styleDefaults = []): array {
+  public function importAll(File $file, string $kind, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
     $info = $this->inspect($file);
     $total = (int) ($info['count'] ?? 0);
     if ($total > self::SYNC_IMPORT_MAX) {
       throw new \RuntimeException(sprintf('File holds %d features (inline limit: %d). Use the dedicated import form.', $total, self::SYNC_IMPORT_MAX));
     }
+    $fromEpsg = $this->resolveEpsg($crs, $file);
+    $options = self::normalizeImportOptions($options);
     // Best effort: thousands of revisioned saves need room. Silenced for
     // hosts forbidding it (the Batch form remains the fallback).
     if (function_exists('set_time_limit')) {
@@ -121,7 +336,7 @@ class GeofileImporter {
     $traceIds = [];
     try {
       foreach (GeoJsonStreamReader::readFeatures($handle) as $feature) {
-        $trace = $this->createTrace($feature, $file, $kind, $styleDefaults);
+        $trace = $this->createTrace($feature, $file, $kind, $styleDefaults, $fromEpsg, $options);
         if ($trace !== NULL) {
           $traceIds[] = (int) $trace->id();
           $imported++;
@@ -151,8 +366,9 @@ class GeofileImporter {
    *
    * @param int $fid
    *   Source file entity ID (archive, kept permanent).
-   * @param int $nid
-   *   Map node ID the created traces are attached to.
+   * @param int|null $nid
+   *   Map node ID the created traces are attached to, or NULL to import
+   *   into the shared trace library without attaching to any map.
    * @param string $kind
    *   GeofileTrace::KIND_TRACE or KIND_BACKGROUND.
    * @param int $offset
@@ -161,18 +377,27 @@ class GeofileImporter {
    *   Max features to import in this call.
    * @param array $styleDefaults
    *   Default Leaflet style applied when a feature has none.
+   * @param string|null $crs
+   *   Canonical CRS or raw declared name. NULL = detect from file header.
+   * @param array $options
+   *   Import options (see normalizeImportOptions()).
    *
    * @return array{imported: int, skipped: int, trace_ids: int[], done: bool}
    *   Import outcome; done=TRUE when the stream is exhausted.
    */
-  public function importChunk(int $fid, int $nid, string $kind, int $offset, int $limit, array $styleDefaults = []): array {
+  public function importChunk(int $fid, ?int $nid, string $kind, int $offset, int $limit, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
     $file = $this->entityTypeManager->getStorage('file')->load($fid);
     if (!$file instanceof File) {
       throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
     }
-    $node = $this->entityTypeManager->getStorage('node')->load($nid);
-    if (!$node instanceof NodeInterface) {
-      throw new \RuntimeException(sprintf('Map node %d not found.', $nid));
+    $fromEpsg = $this->resolveEpsg($crs, $file);
+    $options = self::normalizeImportOptions($options);
+    $node = NULL;
+    if ($nid !== NULL) {
+      $node = $this->entityTypeManager->getStorage('node')->load($nid);
+      if (!$node instanceof NodeInterface) {
+        throw new \RuntimeException(sprintf('Map node %d not found.', $nid));
+      }
     }
 
     $handle = GeoJsonStreamReader::open($file->getFileUri());
@@ -191,7 +416,7 @@ class GeofileImporter {
           unset($feature);
           break;
         }
-        $trace = $this->createTrace($feature, $file, $kind, $styleDefaults);
+        $trace = $this->createTrace($feature, $file, $kind, $styleDefaults, $fromEpsg, $options);
         if ($trace !== NULL) {
           $traceIds[] = (int) $trace->id();
           $imported++;
@@ -207,7 +432,7 @@ class GeofileImporter {
       fclose($handle);
     }
 
-    if ($traceIds !== []) {
+    if ($traceIds !== [] && $node instanceof NodeInterface) {
       $this->attachTraces($node, $traceIds);
     }
 
@@ -220,25 +445,556 @@ class GeofileImporter {
   }
 
   /**
+   * Imports all line geometries of a file as ONE merged MultiLineString trace.
+   *
+   * Designed for background layers (readonly): a fond with tens of
+   * thousands of features would otherwise mean tens of thousands of
+   * revisionable entities (slow import) and tens of thousands of map
+   * layers (out of memory on display). Here the whole file becomes a
+   * single trace = a single polyline on the map.
+   *
+   * Streaming: coordinates are accumulated as WKT fragments (memory ~ file
+   * size, not entities), bbox is computed incrementally. Non-line
+   * geometries (Point, Polygon...) are counted as skipped.
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   Source GeoJSON file (FeatureCollection).
+   * @param string $kind
+   *   Trace kind (typically GeofileTrace::KIND_BACKGROUND).
+   * @param array $styleDefaults
+   *   Leaflet style stored on the merged trace.
+   * @param string|null $label
+   *   Trace label (defaults to the file name without extension).
+   * @param string|null $crs
+   *   Canonical CRS or raw declared name. NULL = detect from file header.
+   * @param array $options
+   *   Import options (see normalizeImportOptions()): le filtre s'applique
+   *   aux features, et chaque ligne conservée reçoit son label (attributs
+   *   concaténés) + son style (mapping par valeur) dans des tableaux
+   *   parallèles (_part_labels, _part_palette/_part_styles) alignés sur
+   *   l'ordre des parties du MultiLineString. La palette est omise quand
+   *   toutes les parties portent le style de la trace (cas uniforme).
+   *
+   * @return array{trace_id: int, merged: int, skipped: int}
+   *   The created trace ID, merged line count and skipped feature count.
+   *
+   * @throws \RuntimeException
+   *   If the file holds no usable line geometry or declares an
+   *   unsupported CRS.
+   */
+  public function importMerged(File $file, string $kind, array $styleDefaults = [], ?string $label = NULL, ?string $crs = NULL, array $options = []): array {
+    $fromEpsg = $this->resolveEpsg($crs, $file);
+    $options = self::normalizeImportOptions($options);
+    if ($options['default_style'] !== []) {
+      $styleDefaults = $options['default_style'];
+    }
+    $handle = GeoJsonStreamReader::open($file->getFileUri());
+    $parts = [];
+    $partLabels = [];
+    $partStyleIdx = [];
+    $palette = [];
+    $paletteMap = [];
+    $merged = 0;
+    $skipped = 0;
+    $minx = INF;
+    $miny = INF;
+    $maxx = -INF;
+    $maxy = -INF;
+    try {
+      foreach (GeoJsonStreamReader::readFeatures($handle) as $feature) {
+        $props = (isset($feature['properties']) && is_array($feature['properties'])) ? $feature['properties'] : [];
+        if (!$this->passesFilter($props, $options)) {
+          $skipped++;
+          unset($feature);
+          continue;
+        }
+        $geometry = $feature['geometry'] ?? NULL;
+        $type = is_array($geometry) ? ($geometry['type'] ?? '') : '';
+        $coords = is_array($geometry) ? ($geometry['coordinates'] ?? NULL) : NULL;
+        $lines = [];
+        if ($type === 'LineString' && is_array($coords)) {
+          $lines[] = $coords;
+        }
+        elseif ($type === 'MultiLineString' && is_array($coords)) {
+          foreach ($coords as $line) {
+            if (is_array($line)) {
+              $lines[] = $line;
+            }
+          }
+        }
+        if ($lines === []) {
+          $skipped++;
+          unset($feature);
+          continue;
+        }
+        foreach ($lines as $line) {
+          // Reprojection AVANT WKT + bbox (stockage systématique 4326).
+          $line = GeofileProjection::reprojectPositions($line, $fromEpsg);
+          if (!is_array($line)) {
+            continue;
+          }
+          $wktLine = $this->positionsToWkt($line);
+          if ($wktLine === NULL) {
+            continue;
+          }
+          $parts[] = '(' . $wktLine . ')';
+          $merged++;
+          $this->expandBbox($line, $minx, $miny, $maxx, $maxy);
+          // Données par partie, alignées sur les parties conservées
+          // (label + index de palette, jamais pour les lignes écartées).
+          $partLabels[] = $this->buildLabel($props, $options);
+          $lineStyle = $this->resolveImportStyle($props, $options, $styleDefaults);
+          $hash = json_encode($lineStyle, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+          if (!isset($paletteMap[$hash])) {
+            $paletteMap[$hash] = count($palette);
+            $palette[] = $lineStyle;
+          }
+          $partStyleIdx[] = $paletteMap[$hash];
+        }
+        unset($feature);
+      }
+    }
+    finally {
+      fclose($handle);
+    }
+    if ($parts === []) {
+      throw new \RuntimeException('No LineString/MultiLineString geometry found in this file.');
+    }
+    $wkt = 'MULTILINESTRING (' . implode(',', $parts) . ')';
+    unset($parts);
+    try {
+      $geom = $this->geoPhp->load($wkt, 'wkt');
+    }
+    catch (\Exception) {
+      $geom = NULL;
+    }
+    if ($geom === NULL) {
+      throw new \RuntimeException('Merged geometry could not be parsed.');
+    }
+
+    $traceLabel = $label !== NULL && trim($label) !== ''
+      ? mb_substr(trim($label), 0, 255)
+      : mb_substr(pathinfo($file->getFilename(), PATHINFO_FILENAME), 0, 255);
+    $merged_attrs = [
+      '_merged_count' => $merged,
+      '_merged_from' => $file->getFilename(),
+      '_part_labels' => $partLabels,
+    ];
+    // Palette omise si uniforme (toutes les parties au style de la trace).
+    if (!(count($palette) === 1 && $palette[0] == $styleDefaults)) {
+      $merged_attrs['_part_palette'] = $palette;
+      $merged_attrs['_part_styles'] = $partStyleIdx;
+    }
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    /** @var \Drupal\geofile_field\Entity\GeofileTrace $trace */
+    $trace = $storage->create([
+      'label' => $traceLabel !== '' ? $traceLabel : $file->getFilename(),
+      'kind' => $kind,
+      'crs' => GeofileProjection::canonicalName($fromEpsg),
+      'geom_wkt' => $geom->out('wkt'),
+      'geom_type' => $geom->getGeomType(),
+      'bbox_minx' => $minx,
+      'bbox_miny' => $miny,
+      'bbox_maxx' => $maxx,
+      'bbox_maxy' => $maxy,
+      'attrs' => json_encode($merged_attrs, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+      'style' => json_encode($styleDefaults, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+      'source_file' => $file->id(),
+      'source_format' => 'geojson',
+    ]);
+    $trace->setRevisionLogMessage($this->t('Imported merged (@n lines) from @file.', [
+      '@n' => $merged,
+      '@file' => $file->getFilename(),
+    ]));
+    $trace->save();
+    return [
+      'trace_id' => (int) $trace->id(),
+      'merged' => $merged,
+      'skipped' => $skipped,
+    ];
+  }
+
+  /**
+   * Converts one LineString coordinate list to a WKT fragment.
+   *
+   * @param array $positions
+   *   List of [x, y(, z)] positions.
+   *
+   * @return string|null
+   *   "x y[, ...]" fragment, or NULL if fewer than 2 valid positions.
+   */
+  protected function positionsToWkt(array $positions): ?string {
+    $pairs = [];
+    foreach ($positions as $pos) {
+      if (!is_array($pos) || count($pos) < 2 || !is_numeric($pos[0]) || !is_numeric($pos[1])) {
+        continue;
+      }
+      $pair = (string) (float) $pos[0] . ' ' . (string) (float) $pos[1];
+      if (isset($pos[2]) && is_numeric($pos[2])) {
+        $pair .= ' ' . (string) (float) $pos[2];
+      }
+      $pairs[] = $pair;
+    }
+    return count($pairs) >= 2 ? implode(',', $pairs) : NULL;
+  }
+
+  /**
+   * Expands a bounding box with one LineString coordinate list (by ref).
+   */
+  protected function expandBbox(array $positions, float &$minx, float &$miny, float &$maxx, float &$maxy): void {
+    foreach ($positions as $pos) {
+      if (!is_array($pos) || count($pos) < 2 || !is_numeric($pos[0]) || !is_numeric($pos[1])) {
+        continue;
+      }
+      $x = (float) $pos[0];
+      $y = (float) $pos[1];
+      if ($x < $minx) {
+        $minx = $x;
+      }
+      if ($y < $miny) {
+        $miny = $y;
+      }
+      if ($x > $maxx) {
+        $maxx = $x;
+      }
+      if ($y > $maxy) {
+        $maxy = $y;
+      }
+    }
+  }
+
+  /**
+   * Counts the traces referencing a source file.
+   */
+  public function countTracesOfFile(int $fid): int {
+    return (int) $this->entityTypeManager->getStorage('geofile_trace')->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('source_file', $fid)
+      ->count()
+      ->execute();
+  }
+
+  /**
+   * Deletes one chunk of the traces of a source file.
+   *
+   * Each deleted trace is first detached from every map node referencing
+   * it (field_geofile_traces deltas removed, node re-saved with a new
+   * revision). The source file entity itself is kept.
+   *
+   * @param int $fid
+   *   Source file entity ID.
+   * @param int $limit
+   *   Max traces deleted in this call.
+   *
+   * @return array{deleted: int, done: bool}
+   *   Deleted count; done=TRUE when no trace references the file anymore.
+   */
+  public function deleteTracesChunk(int $fid, int $limit = 200): array {
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    $ids = array_values($storage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('source_file', $fid)
+      ->sort('id')
+      ->range(0, $limit)
+      ->execute());
+    if ($ids === []) {
+      return ['deleted' => 0, 'done' => TRUE];
+    }
+    $this->detachTracesFromNodes(array_map('intval', $ids));
+    $traces = $storage->loadMultiple($ids);
+    $storage->delete($traces);
+    return ['deleted' => count($ids), 'done' => count($ids) < $limit];
+  }
+
+  /**
+   * Deletes a single trace (detached from every map first).
+   *
+   * @param int $tid
+   *   Trace entity ID.
+   *
+   * @return string
+   *   The deleted trace label (for confirmation messages).
+   *
+   * @throws \RuntimeException
+   *   If the trace entity does not exist.
+   */
+  public function deleteSingleTrace(int $tid): string {
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    $trace = $storage->load($tid);
+    if (!$trace instanceof GeofileTrace) {
+      throw new \RuntimeException(sprintf('Trace %d not found.', $tid));
+    }
+    $label = $trace->label();
+    $this->detachTracesFromNodes([$tid]);
+    $storage->delete([$trace]);
+    return $label;
+  }
+
+  /**
+   * Deletes a source file and all its associated traces.
+   *
+   * @param int $fid
+   *   Source file entity ID.
+   *
+   * @return array{traces_deleted: int, file_deleted: bool}
+   *   Outcome. The physical file is removed only when no other file usage
+   *   remains; the file entity is always deleted.
+   *
+   * @throws \RuntimeException
+   *   If the file entity does not exist.
+   */
+  public function deleteFileAndTraces(int $fid): array {
+    $file = $this->entityTypeManager->getStorage('file')->load($fid);
+    if (!$file instanceof File) {
+      throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
+    }
+    $tracesDeleted = 0;
+    do {
+      $outcome = $this->deleteTracesChunk($fid, 500);
+      $tracesDeleted += $outcome['deleted'];
+    } while (!$outcome['done']);
+    $uri = $file->getFileUri();
+    $file->delete();
+    // Physical cleanup only when nothing else uses the file (traces use
+    // entity_reference, not file usage, so usages here mean other modules).
+    try {
+      if (empty($this->fileUsage->listUsage($file))) {
+        $this->fileSystem->delete($uri);
+      }
+    }
+    catch (\Exception) {
+    }
+    return ['traces_deleted' => $tracesDeleted, 'file_deleted' => TRUE];
+  }
+
+  /**
+   * Removes trace references from every map node holding them.
+   *
+   * @param int[] $tids
+   *   Trace IDs to detach.
+   */
+  protected function detachTracesFromNodes(array $tids): void {
+    if ($tids === []) {
+      return;
+    }
+    $lookup = array_fill_keys(array_map('intval', $tids), TRUE);
+    $nodeStorage = $this->entityTypeManager->getStorage('node');
+    $nids = array_values($nodeStorage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('field_geofile_traces', $tids, 'IN')
+      ->execute());
+    foreach ($nids as $nid) {
+      $node = $nodeStorage->load($nid);
+      if (!$node instanceof NodeInterface || !$node->hasField('field_geofile_traces')) {
+        continue;
+      }
+      $kept = [];
+      $removed = 0;
+      foreach ($node->get('field_geofile_traces') as $item) {
+        $tid = (int) ($item->target_id ?? 0);
+        if (isset($lookup[$tid])) {
+          $removed++;
+          continue;
+        }
+        $kept[] = ['target_id' => $tid];
+      }
+      if ($removed === 0) {
+        continue;
+      }
+      $node->set('field_geofile_traces', $kept);
+      $node->setNewRevision(TRUE);
+      $node->setRevisionLogMessage($this->t('Detached @n deleted trace(s).', ['@n' => $removed]));
+      $node->save();
+    }
+  }
+
+  /**
+   * Resolves the source EPSG for an import (explicit value wins).
+   *
+   * @param string|null $crs
+   *   Canonical CRS, raw declared name, or NULL (detect from file).
+   *
+   * @return int
+   *   EPSG code.
+   *
+   * @throws \RuntimeException
+   *   If the CRS is unsupported.
+   */
+  protected function resolveEpsg(?string $crs, File $file): int {
+    if ($crs !== NULL && preg_match('/^\s*EPSG\s*:\s*(\d+)\s*$/i', trim($crs), $m)) {
+      return GeofileProjection::normalize($crs);
+    }
+    if ($crs !== NULL && trim($crs) !== '') {
+      return GeofileProjection::normalize($crs);
+    }
+    return GeofileProjection::normalize(GeoJsonStreamReader::detectCrs($file->getFileUri()));
+  }
+
+  /**
+   * Reprojects stored traces of a file from the file CRS to EPSG:4326.
+   *
+   * Repair path for files imported BEFORE CRS support (e.g. Lambert-93
+   * archives stored native): WKT + bbox are rewritten in lon/lat, one new
+   * revision per trace. Idempotent: traces already in lon/lat with
+   * crs=EPSG:4326 are skipped.
+   *
+   * @param int $fid
+   *   Source file entity ID.
+   * @param int $offset
+   *   Zero-based trace ordinal to start from.
+   * @param int $limit
+   *   Max traces processed in this call.
+   *
+   * @return array{reprojected: int, skipped: int, total: int, done: bool, from: string}
+   *   Outcome; done=TRUE when every trace was visited.
+   *
+   * @throws \RuntimeException
+   *   If the file is missing or declares an unsupported CRS.
+   */
+  public function reprojectFileTraces(int $fid, int $offset = 0, int $limit = 25): array {
+    $file = $this->entityTypeManager->getStorage('file')->load($fid);
+    if (!$file instanceof File) {
+      throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
+    }
+    $fromEpsg = GeofileProjection::normalize(GeoJsonStreamReader::detectCrs($file->getFileUri()));
+    $from = GeofileProjection::canonicalName($fromEpsg);
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    $total = (int) $storage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('source_file', $fid)
+      ->count()
+      ->execute();
+    if ($fromEpsg === GeofileProjection::EPSG_WGS84) {
+      return ['reprojected' => 0, 'skipped' => $total, 'total' => $total, 'done' => TRUE, 'from' => $from];
+    }
+    $ids = array_values($storage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('source_file', $fid)
+      ->sort('id')
+      ->range($offset, $limit)
+      ->execute());
+    $reprojected = 0;
+    $skipped = 0;
+    foreach ($ids as $tid) {
+      $trace = $storage->load($tid);
+      if (!$trace instanceof GeofileTrace) {
+        $skipped++;
+        continue;
+      }
+      if ($this->looksLikeLonLat($trace)) {
+        // Déjà en lon/lat (réparé ou importé après le support CRS) :
+        // tamponne le champ sans nouvelle révision.
+        $trace->set('crs', GeofileProjection::canonicalName(GeofileProjection::EPSG_WGS84));
+        $trace->setNewRevision(FALSE);
+        $trace->save();
+        $skipped++;
+        continue;
+      }
+      try {
+        $geom = $this->geoPhp->load($trace->get('geom_wkt')->value, 'wkt');
+      }
+      catch (\Exception) {
+        $geom = NULL;
+      }
+      if ($geom === NULL) {
+        $skipped++;
+        continue;
+      }
+      $geojson = json_decode($geom->out('json'), TRUE);
+      if (!is_array($geojson) || empty($geojson['type'])) {
+        $skipped++;
+        continue;
+      }
+      $geojson = GeofileProjection::reprojectGeometry($geojson, $fromEpsg);
+      try {
+        $new_geom = $this->geoPhp->load(json_encode($geojson), 'json');
+      }
+      catch (\Exception) {
+        $new_geom = NULL;
+      }
+      if ($new_geom === NULL) {
+        $skipped++;
+        continue;
+      }
+      $bbox = $this->normalizeBbox($new_geom->getBBox());
+      if ($bbox === NULL) {
+        $skipped++;
+        continue;
+      }
+      $attrs = [];
+      $rawAttrs = $trace->get('attrs')->value;
+      if (is_string($rawAttrs) && $rawAttrs !== '') {
+        $decoded = json_decode($rawAttrs, TRUE);
+        if (is_array($decoded)) {
+          $attrs = $decoded;
+        }
+      }
+      $attrs['_reprojected_from'] = $from;
+      $trace->set('geom_wkt', $new_geom->out('wkt'));
+      $trace->set('bbox_minx', $bbox['minx']);
+      $trace->set('bbox_miny', $bbox['miny']);
+      $trace->set('bbox_maxx', $bbox['maxx']);
+      $trace->set('bbox_maxy', $bbox['maxy']);
+      $trace->set('attrs', json_encode($attrs, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+      $trace->set('crs', GeofileProjection::canonicalName(GeofileProjection::EPSG_WGS84));
+      $trace->setNewRevision(TRUE);
+      $trace->setRevisionLogMessage($this->t('Reprojected @from → EPSG:4326.', ['@from' => $from]));
+      $trace->setRevisionUserId(0);
+      $trace->setRevisionCreationTime(\Drupal::time()->getRequestTime());
+      $trace->save();
+      $reprojected++;
+      unset($trace, $geom, $new_geom);
+    }
+    $done = ($offset + $limit) >= $total;
+    return ['reprojected' => $reprojected, 'skipped' => $skipped, 'total' => $total, 'done' => $done, 'from' => $from];
+  }
+
+  /**
+   * Heuristique lon/lat : bbox dans les plages WGS84.
+   *
+   * Les coordonnées natives Lambert-93 (10^5–10^6 m) ou Web-Mercator
+   * (10^6–10^7 m) ne passent jamais ce test.
+   */
+  protected function looksLikeLonLat(GeofileTrace $trace): bool {
+    try {
+      $minx = (float) $trace->get('bbox_minx')->value;
+      $miny = (float) $trace->get('bbox_miny')->value;
+      $maxx = (float) $trace->get('bbox_maxx')->value;
+      $maxy = (float) $trace->get('bbox_maxy')->value;
+    }
+    catch (\Exception) {
+      return FALSE;
+    }
+    return $minx >= -180 && $maxx <= 180 && $miny >= -90 && $maxy <= 90 && $minx <= $maxx && $miny <= $maxy;
+  }
+
+  /**
    * Creates one trace entity from a decoded feature.
    *
-   * @param array $feature
-   *   Decoded GeoJSON feature.
-   * @param \Drupal\file\Entity\File $file
-   *   Source archive file.
-   * @param string $kind
-   *   Trace kind.
-   * @param array $styleDefaults
-   *   Default style.
-   *
-   * @return \Drupal\geofile_field\Entity\GeofileTrace|null
-   *   The saved trace, or NULL if the feature has no usable geometry.
+   * Applies the import options: filter (skip when unmatched), style
+   * (attribute value mapping, fallback default) and label (configured
+   * attributes concatenation, fallback historic extraction).
    */
-  protected function createTrace(array $feature, File $file, string $kind, array $styleDefaults): ?GeofileTrace {
+  protected function createTrace(array $feature, File $file, string $kind, array $styleDefaults, int $fromEpsg = GeofileProjection::EPSG_WGS84, array $options = []): ?GeofileTrace {
+    $props = is_array($feature['properties'] ?? NULL) ? $feature['properties'] : [];
+    if (!$this->passesFilter($props, $options)) {
+      return NULL;
+    }
     $geometry = $feature['geometry'] ?? NULL;
     if (!is_array($geometry) || empty($geometry['type']) || empty($geometry['coordinates'])) {
       return NULL;
     }
+    // Surcharge CRS au niveau feature (rare, spec legacy) sinon fichier.
+    if (isset($feature['crs'])) {
+      try {
+        $fromEpsg = GeofileProjection::normalize(GeofileProjection::rawName($feature['crs']));
+      }
+      catch (\RuntimeException) {
+        return NULL;
+      }
+    }
+    // Normalisation systématique vers EPSG:4326 avant stockage.
+    $geometry = GeofileProjection::reprojectGeometry($geometry, $fromEpsg);
     try {
       $geom = $this->geoPhp->load(json_encode($geometry), 'json');
     }
@@ -258,13 +1014,15 @@ class GeofileImporter {
     }
 
     $props = is_array($feature['properties'] ?? NULL) ? $feature['properties'] : [];
-    $label = $this->extractLabel($props);
+    $label = $this->buildLabel($props, $options);
+    $style = $this->resolveImportStyle($props, $options, $styleDefaults);
 
     $storage = $this->entityTypeManager->getStorage('geofile_trace');
     /** @var \Drupal\geofile_field\Entity\GeofileTrace $trace */
     $trace = $storage->create([
       'label' => mb_substr($label, 0, 255),
       'kind' => $kind,
+      'crs' => GeofileProjection::canonicalName($fromEpsg),
       'geom_wkt' => $wkt,
       'geom_type' => $geom->getGeomType(),
       'bbox_minx' => $bbox['minx'],
@@ -272,7 +1030,7 @@ class GeofileImporter {
       'bbox_maxx' => $bbox['maxx'],
       'bbox_maxy' => $bbox['maxy'],
       'attrs' => json_encode($props, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-      'style' => json_encode($styleDefaults, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+      'style' => json_encode($style, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'source_file' => $file->id(),
       'source_format' => 'geojson',
     ]);

@@ -82,6 +82,151 @@ class GeoJsonStreamReader {
   }
 
   /**
+   * Detects the collection-level CRS without loading features.
+   *
+   * Reads only the header (up to the "features" array, capped like the
+   * preamble scan) and extracts the legacy "crs" member
+   * ({"type":"name","properties":{"name":"..."}}).
+   *
+   * @param string $uri
+   *   Drupal stream wrapper URI or plain filesystem path.
+   *
+   * @return string|null
+   *   Raw CRS name (properties.name/code) or NULL when absent.
+   */
+  public static function detectCrs(string $uri): ?string {
+    $handle = self::open($uri);
+    try {
+      $text = '';
+      $maxPreamble = 1048576;
+      $end = NULL;
+      while (!feof($handle)) {
+        $chunk = fread($handle, 8192);
+        if ($chunk === FALSE || $chunk === '') {
+          break;
+        }
+        $text .= $chunk;
+        if (strlen($text) > $maxPreamble) {
+          $text = substr($text, 0, $maxPreamble);
+          break;
+        }
+        $end = self::findFeaturesBracket($text);
+        if ($end !== NULL) {
+          break;
+        }
+      }
+      if ($end === NULL) {
+        $end = self::findFeaturesBracket($text);
+      }
+      $preamble = $end !== NULL ? substr($text, 0, $end) : $text;
+      $raw = self::extractBalancedMember($preamble, 'crs');
+      if ($raw === NULL) {
+        return NULL;
+      }
+      $decoded = json_decode($raw, TRUE);
+      if (!is_array($decoded)) {
+        return NULL;
+      }
+      return \Drupal\geofile_field\Crs\GeofileProjection::rawName($decoded);
+    }
+    finally {
+      fclose($handle);
+    }
+  }
+
+  /**
+   * Extracts the raw JSON value of a top-level-ish object member.
+   *
+   * Scans $text for "key" outside strings, then reads the balanced {...}
+   * value that follows the colon.
+   *
+   * @param string $text
+   *   Header text to scan.
+   * @param string $key
+   *   Member name (e.g. "crs").
+   *
+   * @return string|null
+   *   Raw JSON of the value, or NULL if absent/not an object.
+   */
+  protected static function extractBalancedMember(string $text, string $key): ?string {
+    $len = strlen($text);
+    $keyLen = strlen($key);
+    $inString = FALSE;
+    $escaped = FALSE;
+    for ($i = 0; $i < $len; $i++) {
+      $c = $text[$i];
+      if ($inString) {
+        if ($escaped) {
+          $escaped = FALSE;
+        }
+        elseif ($c === '\\') {
+          $escaped = TRUE;
+        }
+        elseif ($c === '"') {
+          $inString = FALSE;
+        }
+        continue;
+      }
+      if ($c !== '"') {
+        continue;
+      }
+      if (substr($text, $i + 1, $keyLen) === $key && ($i + 1 + $keyLen) < $len && $text[$i + 1 + $keyLen] === '"') {
+        $j = $i + 1 + $keyLen + 1;
+        while ($j < $len && ($text[$j] === ' ' || $text[$j] === "\t" || $text[$j] === "\n" || $text[$j] === "\r")) {
+          $j++;
+        }
+        if ($j >= $len || $text[$j] !== ':') {
+          $inString = TRUE;
+          continue;
+        }
+        $j++;
+        while ($j < $len && ($text[$j] === ' ' || $text[$j] === "\t" || $text[$j] === "\n" || $text[$j] === "\r")) {
+          $j++;
+        }
+        if ($j >= $len || $text[$j] !== '{') {
+          return NULL;
+        }
+        // Balanced read from $j.
+        $out = '';
+        $depth = 0;
+        $sIn = FALSE;
+        $sEsc = FALSE;
+        for ($k = $j; $k < $len; $k++) {
+          $ch = $text[$k];
+          $out .= $ch;
+          if ($sIn) {
+            if ($sEsc) {
+              $sEsc = FALSE;
+            }
+            elseif ($ch === '\\') {
+              $sEsc = TRUE;
+            }
+            elseif ($ch === '"') {
+              $sIn = FALSE;
+            }
+            continue;
+          }
+          if ($ch === '"') {
+            $sIn = TRUE;
+          }
+          elseif ($ch === '{') {
+            $depth++;
+          }
+          elseif ($ch === '}') {
+            $depth--;
+            if ($depth === 0) {
+              return $out;
+            }
+          }
+        }
+        return NULL;
+      }
+      $inString = TRUE;
+    }
+    return NULL;
+  }
+
+  /**
    * Locates the opening bracket of the "features" array.
    *
    * Reads the whole preamble into memory (headers are small: type,

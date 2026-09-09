@@ -1,0 +1,11 @@
+{
+  "name": "drupal/geofile_field",
+  "type": "drupal-module",
+  "description": "Stores geographic traces (GeoJSON/GPX/KML) as revisionable entities with materialized bbox. Normalizes imported geometries to EPSG:4326 (proj4php reprojection) and keeps the source CRS per trace.",
+  "license": "GPL-2.0-or-later",
+  "minimum-stability": "dev",
+  "require": {
+    "drupal/core": "^10.2",
+    "proj4php/proj4php": "^2.0"
+  }
+}

@@ -274,6 +274,8 @@ class TraceController extends ControllerBase {
     $trace = $storage->create([
       'label' => $cleanLabel,
       'kind' => GeofileTrace::KIND_TRACE,
+      // Géométrie dessinée sur la carte (déjà lon/lat WGS84).
+      'crs' => 'EPSG:4326',
       'geom_wkt' => $geom->out('wkt'),
       'geom_type' => $geom->getGeomType(),
       'bbox_minx' => $bbox[0],
@@ -701,6 +703,11 @@ class TraceController extends ControllerBase {
         'page_size' => $pageSize,
         'has_more' => $hasMore,
         'bbox' => $bbox,
+        // Rendu dual conseillé : éditable => SVG, fond => Canvas.
+        'renderers' => [
+          'trace' => 'svg',
+          'background' => 'canvas',
+        ],
       ],
     ];
     $response = new JsonResponse($payload);
@@ -765,10 +772,14 @@ class TraceController extends ControllerBase {
         '_revision_id' => (int) $trace->getRevisionId(),
         '_label' => $trace->label(),
         '_kind' => $trace->get('kind')->value,
+        '_crs' => $trace->get('crs')->value ?? 'EPSG:4326',
         '_geom_type' => $trace->get('geom_type')->value,
         '_style_group' => $styleGroupId ? (int) $styleGroupId : NULL,
         '_source' => $sourceName,
         '_source_fid' => $sourceFid,
+        // Rendu dual : trace éditable => SVG, fond non éditable => Canvas.
+        '_editable' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND,
+        '_renderer' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND ? 'svg' : 'canvas',
       ],
       'style' => $style,
     ];

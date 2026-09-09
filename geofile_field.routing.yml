@@ -6,6 +6,86 @@ geofile_field.import:
   requirements:
     _permission: 'add geofile traces'
 
+geofile_field.files_admin:
+  path: '/admin/content/geofile-files'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\GeofileFileController::overview'
+    _title: 'Geofile source files'
+  requirements:
+    _permission: 'delete geofile traces'
+
+geofile_field.file_delete_traces:
+  path: '/admin/content/geofile-files/{file}/delete-traces'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeofileDeleteTracesConfirm'
+    _title: 'Delete traces of a source file'
+  requirements:
+    _permission: 'delete geofile traces'
+    file: '\d+'
+
+geofile_field.file_delete:
+  path: '/admin/content/geofile-files/{file}/delete'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeofileDeleteFileConfirm'
+    _title: 'Delete source file and its traces'
+  requirements:
+    _permission: 'delete geofile traces'
+    file: '\d+'
+
+geofile_field.file_detail:
+  path: '/admin/content/geofile-files/{file}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\GeofileFileController::detail'
+    _title: 'Geofile file detail (traces)'
+  requirements:
+    _permission: 'view geofile traces'
+    file: '\d+'
+
+geofile_field.trace_delete:
+  path: '/admin/content/geofile-files/{file}/traces/{trace}/delete'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeofileDeleteTraceConfirm'
+    _title: 'Delete a trace'
+  requirements:
+    _permission: 'delete geofile traces'
+    file: '\d+'
+    trace: '\d+'
+
+geofile_field.file_reproject:
+  path: '/admin/content/geofile-files/{file}/reproject'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeofileReprojectConfirm'
+    _title: 'Reproject traces to WGS84'
+  requirements:
+    _permission: 'edit geofile traces'
+    file: '\d+'
+
+geofile_field.traces_admin:
+  path: '/admin/content/geofile-traces'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceInspectController::listing'
+    _title: 'Geofile traces (contrôle)'
+  requirements:
+    _permission: 'view geofile traces'
+
+geofile_field.trace_inspect:
+  path: '/admin/content/geofile-traces/{trace}'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceInspectController::detail'
+    _title: 'Geofile trace (fiche de contrôle)'
+  requirements:
+    _permission: 'view geofile traces'
+    trace: '\d+'
+
+geofile_field.trace_dialog:
+  path: '/admin/content/geofile-traces/{trace}/dialog'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceInspectController::dialog'
+    _title: 'Geofile trace details'
+  requirements:
+    _permission: 'view geofile traces'
+    trace: '\d+'
+
 geofile_field.traces:
   path: '/leaflet-edit/traces/{node}'
   defaults:

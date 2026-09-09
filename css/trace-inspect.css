@@ -1,0 +1,69 @@
+/* Fiche de contrôle trace (admin). */
+.geofile-inspect-back {
+  display: inline-block;
+  margin-bottom: 0.5em;
+}
+
+.geofile-inspect-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8em;
+  align-items: end;
+  padding: 0.5em 0;
+}
+
+.geofile-inspect-filters label {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 0.2em;
+  font-weight: bold;
+}
+
+.geofile-inspect-map {
+  min-width: 150px;
+  height: 380px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+}
+
+.geofile-inspect-note {
+  font-size: 0.9em;
+  color: #555;
+}
+
+details pre {
+  max-height: 320px;
+  overflow: auto;
+  background: #f8f8f8;
+  padding: 0.6em;
+  border: 1px solid #ddd;
+}
+
+details code {
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+/* Popup modale "Détails" (détail fichier). */
+.geofile-trace-dialog table {
+  width: 100%;
+  margin-bottom: 1em;
+}
+
+.geofile-trace-dialog caption {
+  font-weight: bold;
+  text-align: left;
+  padding: 0.4em 0;
+}
+
+.geofile-trace-dialog code {
+  display: block;
+  max-height: 160px;
+  overflow: auto;
+  word-break: break-all;
+  white-space: pre-wrap;
+  background: #f8f8f8;
+  padding: 0.5em;
+  border: 1px solid #ddd;
+  font-size: 0.85em;
+}

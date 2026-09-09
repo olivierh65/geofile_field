@@ -40,6 +40,26 @@ function _geofile_field_ensure_traces_widget(): void {
 }
 
 /**
+ * Installs the geofile_trace.crs base field (original CRS storage).
+ *
+ * Geometries are normalized to EPSG:4326 at import; this field keeps the
+ * source CRS (e.g. EPSG:2154 for Lambert-93 files) for traceability and
+ * control. Existing rows default to EPSG:4326; files declared in another
+ * CRS must be reprojected via the file detail action (their stored
+ * coordinates are native, not lon/lat).
+ */
+function geofile_field_update_10003(): void {
+  $manager = \Drupal::entityDefinitionUpdateManager();
+  if ($manager->getFieldStorageDefinition('crs', 'geofile_trace')) {
+    return;
+  }
+  $definitions = \Drupal::service('entity_field.manager')->getBaseFieldDefinitions('geofile_trace');
+  if (isset($definitions['crs'])) {
+    $manager->installFieldStorageDefinition('crs', 'geofile_trace', 'geofile_field', $definitions['crs']);
+  }
+}
+
+/**
  * Switches to the grouped-by-file widget with per-trace attributes.
  */
 function geofile_field_update_10002(): string {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Drupal\geofile_field\Entity;
 
+use Drupal\Core\Entity\EntityChangedTrait;
 use Drupal\Core\Entity\EntityTypeInterface;
 use Drupal\Core\Entity\RevisionableContentEntityBase;
 use Drupal\Core\Field\BaseFieldDefinition;
@@ -62,6 +63,8 @@ use Drupal\Core\Field\BaseFieldDefinition;
  * )
  */
 class GeofileTrace extends RevisionableContentEntityBase {
+
+  use EntityChangedTrait;
 
   /**
    * Trace kinds.
@@ -145,6 +148,15 @@ class GeofileTrace extends RevisionableContentEntityBase {
       ->setRevisionable(TRUE)
       ->setDisplayConfigurable('form', FALSE)
       ->setDisplayConfigurable('view', FALSE);
+
+    $fields['crs'] = BaseFieldDefinition::create('string')
+      ->setLabel(t('CRS'))
+      ->setDescription(t('Original CRS of the imported geometry (normalized, e.g. EPSG:4326, EPSG:2154). Geometries are always stored reprojected to EPSG:4326.'))
+      ->setRevisionable(TRUE)
+      ->setSetting('max_length', 32)
+      ->setDefaultValue('EPSG:4326')
+      ->setDisplayConfigurable('form', FALSE)
+      ->setDisplayConfigurable('view', TRUE);
 
     $fields['style_group'] = BaseFieldDefinition::create('entity_reference')
       ->setLabel(t('Style group'))

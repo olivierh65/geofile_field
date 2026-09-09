@@ -8,3 +8,16 @@ traces_by_file:
   dependencies:
     - core/drupal
     - core/once
+
+trace_inspect:
+  version: 1.x
+  css:
+    component:
+      css/trace-inspect.css: {}
+  js:
+    js/trace-inspect.js: {}
+  dependencies:
+    - core/drupal
+    - core/drupalSettings
+    - core/once
+    - leaflet/leaflet
