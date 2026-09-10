@@ -24,7 +24,7 @@ use Drupal\Core\Field\BaseFieldDefinition;
  *   handlers = {
  *     "access" = "Drupal\geofile_field\GeofileTraceAccessControlHandler",
  *     "form" = {
- *       "default" = "Drupal\Core\Entity\ContentEntityForm",
+ *       "default" = "Drupal\geofile_field\Form\GeofileTraceForm",
  *       "delete" = "Drupal\Core\Entity\ContentEntityDeleteForm",
  *       "revision-delete" = "Drupal\Core\Entity\Form\RevisionDeleteForm",
  *       "revision-revert" = "Drupal\Core\Entity\Form\RevisionRevertForm",
@@ -160,19 +160,10 @@ class GeofileTrace extends RevisionableContentEntityBase {
 
     $fields['style_group'] = BaseFieldDefinition::create('entity_reference')
       ->setLabel(t('Style group'))
-      ->setDescription(t('Shared style group (points grouping). Takes precedence when set.'))
+      ->setDescription(t('Legacy shared style group (points grouping). Kept for storage only, hidden from the form.'))
       ->setRevisionable(TRUE)
       ->setSetting('target_type', 'geofile_style_group')
-      ->setDisplayOptions('form', [
-        'type' => 'entity_reference_autocomplete',
-        'weight' => 5,
-        'settings' => [
-          'match_operator' => 'CONTAINS',
-          'match_limit' => 10,
-          'size' => 60,
-        ],
-      ])
-      ->setDisplayConfigurable('form', TRUE)
+      ->setDisplayConfigurable('form', FALSE)
       ->setDisplayConfigurable('view', TRUE);
 
     $fields['source_file'] = BaseFieldDefinition::create('entity_reference')
@@ -193,14 +184,10 @@ class GeofileTrace extends RevisionableContentEntityBase {
 
     $fields['weight'] = BaseFieldDefinition::create('integer')
       ->setLabel(t('Weight'))
-      ->setDescription(t('Display order on the map.'))
+      ->setDescription(t('Legacy display order (kept for storage only, hidden from the form).'))
       ->setRevisionable(TRUE)
       ->setDefaultValue(0)
-      ->setDisplayOptions('form', [
-        'type' => 'number',
-        'weight' => 10,
-      ])
-      ->setDisplayConfigurable('form', TRUE);
+      ->setDisplayConfigurable('form', FALSE);
 
     $fields['uid'] = BaseFieldDefinition::create('entity_reference')
       ->setLabel(t('Authored by'))
