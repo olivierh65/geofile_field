@@ -505,6 +505,321 @@ class TraceInspectController extends ControllerBase {
   }
 
   /**
+   * Palette de couleurs des versions (cyclée si plus de 10 révisions).
+   */
+  public const COMPARE_COLORS = [
+    '#d73027', '#0571b0', '#1a9850', '#762a83', '#f46d43',
+    '#e6ab02', '#e7298a', '#66a61e', '#7570b3', '#1b9e77',
+  ];
+
+  /**
+   * Comparaison des versions (révisions) d'une trace sur une carte.
+   *
+   * Liste les révisions — même contenu que l'historique
+   * /geofile-trace/{id}/revisions — avec une case à cocher par version ;
+   * les versions cochées s'affichent sur une carte Leaflet, chacune avec
+   * sa couleur (voir js/trace-compare.js).
+   */
+  public function compare(int $trace): array {
+    if (!$this->currentUserService->hasPermission('view geofile traces')) {
+      throw new AccessDeniedHttpException();
+    }
+    $storage = $this->entityTypeManagerService->getStorage('geofile_trace');
+    $entity = $storage->load($trace);
+    if (!$entity instanceof GeofileTrace) {
+      throw new NotFoundHttpException('Trace not found.');
+    }
+    if (!$entity->access('view', $this->currentUserService)) {
+      throw new AccessDeniedHttpException();
+    }
+
+    $build['#attached']['library'][] = 'geofile_field/trace_compare';
+    $build['#cache'] = [
+      'contexts' => ['url.query_args', 'user.permissions'],
+      'tags' => ['geofile_trace:' . $entity->id()],
+      'max-age' => 60,
+    ];
+    $build['back'] = [
+      '#type' => 'link',
+      '#title' => $this->t('← Retour à la liste'),
+      '#url' => Url::fromRoute('geofile_field.traces_admin'),
+      '#attributes' => ['class' => ['geofile-inspect-back']],
+    ];
+    $build['title'] = [
+      '#markup' => '<h2>' . $this->t('Comparer les versions — Trace #@id — @label', [
+        '@id' => $entity->id(),
+        '@label' => $entity->label(),
+      ]) . '</h2>',
+    ];
+
+    // Révisions en ordre chronologique (plus ancienne → plus récente).
+    // (Pas de revisionIds() sur le stockage SQL : requête allRevisions +
+    // loadMultipleRevisions, comme VersionHistoryController du core.)
+    $revisions = [];
+    try {
+      $result = $storage->getQuery()
+        ->accessCheck(FALSE)
+        ->allRevisions()
+        ->condition($entity->getEntityType()->getKey('id'), $entity->id())
+        ->sort($entity->getEntityType()->getKey('revision'), 'ASC')
+        ->execute();
+      if ($result !== []) {
+        $revisions = $storage->loadMultipleRevisions(array_keys($result));
+      }
+    }
+    catch (\Exception) {
+    }
+    $current_vid = (int) $entity->getRevisionId();
+    $date_formatter = \Drupal::service('date.formatter');
+
+    $versions = [];
+    $i = 0;
+    foreach ($revisions as $rev) {
+      if (!$rev instanceof GeofileTrace) {
+        continue;
+      }
+      $vid = (int) $rev->getRevisionId();
+      $wkt = (string) ($rev->get('geom_wkt')->value ?? '');
+      $color = static::COMPARE_COLORS[$i % count(static::COMPARE_COLORS)];
+      $i++;
+      $created = 0;
+      try {
+        $created = (int) $rev->getRevisionCreationTime();
+      }
+      catch (\Exception) {
+      }
+      $author = '—';
+      try {
+        $account = $rev->getRevisionUser();
+        if ($account) {
+          $author = $account->getDisplayName();
+        }
+      }
+      catch (\Exception) {
+      }
+      $log = '';
+      try {
+        $log = (string) ($rev->getRevisionLogMessage() ?? '');
+      }
+      catch (\Exception) {
+      }
+      $rev_url = NULL;
+      try {
+        $rev_url = $rev->toUrl('revision')->toString();
+      }
+      catch (\Exception) {
+      }
+      $versions[] = [
+        'vid' => $vid,
+        'current' => $vid === $current_vid,
+        'date' => $created > 0 ? $date_formatter->format($created, 'medium') : $this->t('—'),
+        'date_sort' => $created,
+        'author' => $author,
+        'log' => $log !== '' ? $log : $this->t('—'),
+        'geom_label' => ($rev->get('geom_type')->value ?? '?') . ' · ' . $this->formatBytes(strlen($wkt)),
+        'revision_url' => $rev_url,
+        'color' => $color,
+        'map' => $this->compareVersionPayload($rev, $wkt, $color, $vid, $created > 0 ? $date_formatter->format($created, 'short') : ''),
+      ];
+    }
+
+    // Pré-sélection : les 2 versions les plus récentes (ou l'unique).
+    $checked_vids = [];
+    if ($versions !== []) {
+      foreach (array_slice($versions, -2) as $v) {
+        $checked_vids[] = $v['vid'];
+      }
+    }
+
+    $map_id = 'geofile-compare-map-' . $entity->id();
+    $rows = [];
+    $map_versions = [];
+    foreach ($versions as $v) {
+      $checked = in_array($v['vid'], $checked_vids, TRUE);
+      $rows[] = [
+        // NB : en tableau Drupal, une cellule render-array DOIT être
+        // enveloppée dans ['data' => ...], sinon elle est interprétée
+        // comme des attributs HTML (plantage Attribute sur l'objet Url).
+        // Case à cocher en élément Form API (rendu garanti + label
+        // accessible) plutôt qu'en HTML brut.
+        'check' => [
+          'data' => [
+            '#type' => 'checkbox',
+            '#title' => $this->t('Afficher la révision @vid', ['@vid' => $v['vid']]),
+            '#title_display' => 'invisible',
+            '#checked' => $checked,
+            '#id' => 'geofile-compare-' . $v['vid'],
+            '#attributes' => [
+              'class' => ['geofile-compare-toggle'],
+              'data-compare-map' => $map_id,
+              'data-vid' => (string) $v['vid'],
+            ],
+          ],
+        ],
+        // Sélecteur de couleur : recolorie la version sur la carte.
+        'color' => [
+          'data' => [
+            '#type' => 'color',
+            '#title' => $this->t('Couleur de la révision @vid', ['@vid' => $v['vid']]),
+            '#title_display' => 'invisible',
+            '#value' => $v['color'],
+            '#id' => 'geofile-compare-color-' . $v['vid'],
+            '#attributes' => [
+              'class' => ['geofile-compare-color'],
+              'data-compare-map' => $map_id,
+              'data-vid' => (string) $v['vid'],
+            ],
+          ],
+        ],
+        'revision' => [
+          'data' => [
+            '#markup' => '#' . $v['vid'] . ($v['current'] ? ' <span class="geofile-compare-current">' . $this->t('(courante)') . '</span>' : ''),
+          ],
+        ],
+        'date' => (string) $v['date'],
+        'author' => $v['author'],
+        'log' => $v['log'],
+        'geom' => $v['geom_label'],
+        'view' => [
+          'data' => $v['revision_url']
+            ? ['#type' => 'link', '#title' => $this->t('Voir'), '#url' => Url::fromUserInput($v['revision_url'])]
+            : $this->t('—'),
+        ],
+      ];
+      $map_payload = $v['map'];
+      $map_payload['vid'] = $v['vid'];
+      $map_payload['checked'] = $checked;
+      $map_versions[] = $map_payload;
+    }
+
+    $build['versions'] = [
+      '#type' => 'details',
+      '#title' => $this->t('Versions (@n) — cochez celles à afficher', ['@n' => count($versions)]),
+      '#open' => TRUE,
+      'table' => [
+        '#type' => 'table',
+        '#header' => [
+          $this->t('Afficher'), $this->t('Couleur'), $this->t('Révision'),
+          $this->t('Date'), $this->t('Auteur'), $this->t('Message'),
+          $this->t('Géométrie'), $this->t('Fiche'),
+        ],
+        '#rows' => $rows,
+        '#empty' => $this->t('Aucune révision trouvée.'),
+      ],
+    ];
+
+    $build['map'] = [
+      '#type' => 'details',
+      '#title' => $this->t('Carte comparative'),
+      '#open' => TRUE,
+      'canvas' => [
+        '#type' => 'html_tag',
+        '#tag' => 'div',
+        '#attributes' => ['id' => $map_id, 'class' => ['geofile-compare-map']],
+      ],
+      'note' => [
+        '#markup' => '<p class="geofile-inspect-note">' . $this->t('Chaque version cochée est dessinée dans sa couleur (modifiable dans la colonne Couleur). Les très grosses géométries sont remplacées par leur rectangle de bbox.') . '</p>',
+      ],
+      // Mode "différences uniquement" : ne montre que les parties
+      // modifiées par rapport à la version affichée la plus ancienne.
+      'diff' => [
+        '#type' => 'container',
+        '#attributes' => ['class' => ['geofile-compare-diff']],
+        'toggle' => [
+          '#type' => 'button',
+          '#value' => $this->t('Afficher uniquement les différences'),
+          '#id' => $map_id . '-diff-toggle',
+          '#attributes' => [
+            'class' => ['button--small', 'geofile-compare-diff-toggle'],
+            'data-compare-map' => $map_id,
+          ],
+        ],
+        'tolerance' => [
+          '#type' => 'number',
+          '#title' => $this->t('Tolérance (m)'),
+          '#value' => 10,
+          '#min' => 0,
+          '#step' => 1,
+          '#id' => $map_id . '-diff-tolerance',
+          '#attributes' => [
+            'class' => ['geofile-compare-tolerance'],
+            'data-compare-map' => $map_id,
+          ],
+        ],
+        'result' => [
+          '#type' => 'container',
+          '#attributes' => [
+            'class' => ['geofile-compare-diff-result'],
+            'data-compare-map' => $map_id,
+          ],
+        ],
+      ],
+      '#attached' => [
+        'drupalSettings' => ['geofileTraceCompare' => [$map_id => ['versions' => $map_versions]]],
+      ],
+    ];
+
+    $history_url = NULL;
+    try {
+      $history_url = $entity->toUrl('version-history')->toString();
+    }
+    catch (\Exception) {
+    }
+    if ($history_url) {
+      $build['history_link'] = [
+        '#markup' => '<p>' . $this->t('Historique natif (annuler / restaurer) : <a href=":url">/geofile-trace/@id/revisions</a>.', [
+          ':url' => $history_url,
+          '@id' => $entity->id(),
+        ]) . '</p>',
+      ];
+    }
+
+    return $build;
+  }
+
+  /**
+   * Payload carte d'une version (GeoJSON complet ou rectangle bbox).
+   */
+  protected function compareVersionPayload(GeofileTrace $rev, string $wkt, string $color, int $vid, string $date_label): array {
+    $bbox = NULL;
+    try {
+      $bbox = [
+        (float) $rev->get('bbox_minx')->value,
+        (float) $rev->get('bbox_miny')->value,
+        (float) $rev->get('bbox_maxx')->value,
+        (float) $rev->get('bbox_maxy')->value,
+      ];
+    }
+    catch (\Exception) {
+    }
+    $payload = [
+      'label' => trim('Rév #' . $vid . ($date_label !== '' ? ' · ' . $date_label : '')),
+      'color' => $color,
+      'geojson' => NULL,
+      'bbox' => $bbox,
+      'bboxOnly' => FALSE,
+    ];
+    if ($wkt === '' || strlen($wkt) > static::PREVIEW_WKT_LIMIT) {
+      $payload['bboxOnly'] = TRUE;
+      return $payload;
+    }
+    try {
+      $geom = $this->geoPhp->load($wkt, 'wkt');
+      $geojson = $geom ? json_decode($geom->out('json'), TRUE) : NULL;
+      if (is_array($geojson) && !empty($geojson['type'])) {
+        $payload['geojson'] = $geojson;
+      }
+      else {
+        $payload['bboxOnly'] = TRUE;
+      }
+    }
+    catch (\Exception) {
+      $payload['bboxOnly'] = TRUE;
+    }
+    return $payload;
+  }
+
+  /**
    * Popup modale de contrôle d'une trace (depuis le détail fichier).
    *
    * Affiche identité/options, géométrie (résumé + WKT aperçu), attributs,
@@ -661,6 +976,10 @@ class TraceInspectController extends ControllerBase {
       'inspect' => [
         'title' => $this->t('Contrôler'),
         'url' => Url::fromRoute('geofile_field.trace_inspect', ['trace' => $trace->id()]),
+      ],
+      'compare' => [
+        'title' => $this->t('Comparer'),
+        'url' => Url::fromRoute('geofile_field.trace_compare', ['trace' => $trace->id()]),
       ],
     ];
     if ($trace->access('update', $this->currentUserService)) {

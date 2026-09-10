@@ -86,6 +86,15 @@ geofile_field.trace_dialog:
     _permission: 'view geofile traces'
     trace: '\d+'
 
+geofile_field.trace_compare:
+  path: '/admin/content/geofile-traces/{trace}/comparer'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceInspectController::compare'
+    _title: 'Comparer les versions d’une trace'
+  requirements:
+    _permission: 'view geofile traces'
+    trace: '\d+'
+
 geofile_field.traces:
   path: '/leaflet-edit/traces/{node}'
   defaults:

@@ -1,0 +1,60 @@
+/* Page "Comparer les versions" (contrôle trace). */
+.geofile-compare-map {
+  min-width: 150px;
+  height: 480px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+}
+
+.geofile-compare-swatch {
+  display: inline-block;
+  width: 1.4em;
+  height: 1.4em;
+  border: 1px solid #333;
+  border-radius: 3px;
+  vertical-align: middle;
+}
+
+.geofile-compare-current {
+  font-weight: bold;
+  color: #067a00;
+}
+
+input.geofile-compare-toggle {
+  width: 1.2em;
+  height: 1.2em;
+  cursor: pointer;
+}
+
+input.geofile-compare-color {
+  width: 3em;
+  height: 2em;
+  padding: 0;
+  border: 1px solid #333;
+  border-radius: 3px;
+  cursor: pointer;
+  background: none;
+}
+
+/* Bloc "différences uniquement" sous la carte. */
+.geofile-compare-diff {
+  margin-top: 0.8em;
+  padding: 0.8em 1em;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  background: #f8f8f8;
+}
+
+.geofile-compare-diff .form-item {
+  display: inline-block;
+  margin: 0 0.8em 0 0;
+}
+
+.geofile-compare-diff-result {
+  margin-top: 0.5em;
+}
+
+.geofile-compare-diff-result ul {
+  margin: 0.4em 0;
+  padding-left: 1.2em;
+}

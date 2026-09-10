@@ -21,3 +21,16 @@ trace_inspect:
     - core/drupalSettings
     - core/once
     - leaflet/leaflet
+
+trace_compare:
+  version: 1.x
+  css:
+    component:
+      css/trace-compare.css: {}
+  js:
+    js/trace-compare.js: {}
+  dependencies:
+    - core/drupal
+    - core/drupalSettings
+    - core/once
+    - leaflet/leaflet
