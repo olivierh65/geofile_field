@@ -294,11 +294,30 @@ class GeofileTracesByFileWidget extends WidgetBase {
       $label = 'Trace #' . $trace->id();
     }
     $geomType = trim((string) ($trace->get('geom_type')->value ?? ''));
-    return $geomType !== '' ? $label . ' · ' . $geomType : $label;
+    $title = $geomType !== '' ? $label . ' · ' . $geomType : $label;
+    // Grouped layer trace (1 table = 1 Multi* trace): show the part
+    // count so editors see the layer size at a glance.
+    $raw = (string) ($trace->get('attrs')->value ?? '');
+    if ($raw !== '') {
+      $attrs = json_decode($raw, TRUE);
+      $count = is_array($attrs) ? (int) ($attrs['_merged_count'] ?? 0) : 0;
+      if ($count > 1) {
+        $title .= ' (' . $count . ')';
+      }
+    }
+    return $title;
   }
 
   /**
    * Builds the attributes summary for a trace.
+   *
+   * Flat traces (one feature = one entity) expose their GeoJSON properties
+   * directly. Grouped traces (one layer/table = one Multi* trace) only
+   * hold internal _* keys at top level plus _part_attrs (one dict per
+   * part) : in that case the per-part attributes are summarized instead
+   * (same reading as the import analysis), otherwise editors would always
+   * see "No attributes" for grouped imports — whatever the source format
+   * (GeoJSON or GeoPackage, the conversion being transparent).
    *
    * @return array
    *   An item_list render array (strings are escaped on render).
@@ -329,6 +348,9 @@ class GeofileTracesByFileWidget extends WidgetBase {
           $items[] = $key . ' : ' . $this->formatAttrValue($value);
           $shown++;
         }
+        if ($shown === 0 && isset($attrs['_part_attrs']) && is_array($attrs['_part_attrs'])) {
+          [$items, $shown, $skipped] = $this->summarizePartAttrs($attrs['_part_attrs']);
+        }
         if ($skipped > 0) {
           $items[] = $this->t('+ @n more attributes', ['@n' => $skipped]);
         }
@@ -342,6 +364,60 @@ class GeofileTracesByFileWidget extends WidgetBase {
       '#items' => $items,
       '#attributes' => ['class' => ['geofile-trace-attrs']],
     ];
+  }
+
+  /**
+   * Summarizes the per-part attributes of a grouped trace.
+   *
+   * @param array $parts
+   *   The _part_attrs list (one sanitized properties dict per part).
+   *
+   * @return array{0: string[], 1: int, 2: int}
+   *   Items ("key : coverage + examples"), shown count, skipped count.
+   */
+  protected function summarizePartAttrs(array $parts): array {
+    $union = [];
+    $examples = [];
+    $count = 0;
+    foreach ($parts as $part) {
+      if (!is_array($part)) {
+        continue;
+      }
+      $count++;
+      foreach ($part as $key => $value) {
+        $key = (string) $key;
+        if ($key === '' || str_starts_with($key, '_') || $value === NULL || $value === '') {
+          continue;
+        }
+        if (!isset($union[$key])) {
+          $union[$key] = 0;
+          $examples[$key] = [];
+        }
+        $union[$key]++;
+        if (is_scalar($value) && count($examples[$key]) < 3) {
+          $text = $this->formatAttrValue($value);
+          if (!in_array($text, $examples[$key], TRUE)) {
+            $examples[$key][] = $text;
+          }
+        }
+      }
+    }
+    ksort($union);
+    $items = [];
+    $shown = 0;
+    $skipped = 0;
+    foreach ($union as $key => $covered) {
+      if ($shown >= self::MAX_ATTRS) {
+        $skipped++;
+        continue;
+      }
+      $suffix = $examples[$key] !== []
+        ? ' (ex. ' . implode(', ', $examples[$key]) . ')'
+        : '';
+      $items[] = $key . ' : ' . $covered . '/' . $count . ' parties' . $suffix;
+      $shown++;
+    }
+    return [$items, $shown, $skipped];
   }
 
   /**

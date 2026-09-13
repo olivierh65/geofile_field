@@ -286,7 +286,6 @@ class TraceInspectController extends ControllerBase {
   protected function traceRow(GeofileTrace $trace, int $file_fid): array {
     $trace_kind = (string) $trace->get('kind')->value;
     $attrs = $this->decodeJson($trace->get('attrs')->value);
-    $attr_keys = array_keys($attrs);
     $style = $this->decodeJson($trace->get('style')->value);
     $wkt = (string) ($trace->get('geom_wkt')->value ?? '');
     return [
@@ -303,9 +302,7 @@ class TraceInspectController extends ControllerBase {
         : $this->t('Trace (SVG)'),
       'geom' => ($trace->get('geom_type')->value ?? '?') . ' · ' . $this->formatBytes(strlen($wkt)),
       'bbox' => $this->formatBbox($trace),
-      'attrs' => count($attr_keys) > 0
-        ? count($attr_keys) . ' : ' . implode(', ', array_slice($attr_keys, 0, 5)) . (count($attr_keys) > 5 ? '…' : '')
-        : $this->t('—'),
+      'attrs' => $this->partAttrsLabel($attrs),
       'style' => $this->summarizeStyle($style),
       'changed' => \Drupal::service('date.formatter')->format((int) $trace->getChangedTime(), 'short'),
       'operations' => [
@@ -418,6 +415,11 @@ class TraceInspectController extends ControllerBase {
     ];
 
     // 3) Attributs (tableaux fusionnés _part_* résumés : N éléments).
+    // Traces groupées (couches/fonds) : les attributs d'origine vivent
+    // dans _part_attrs (1 entrée par partie) — on affiche leur synthèse
+    // (même présentation que "Analyser les attributs" à l'import), pas
+    // les seules clés internes _*.
+    $part_synthesis = $this->partAttrStats($attrs);
     $attr_rows = [];
     foreach ($attrs as $key => $value) {
       $attr_rows[] = [
@@ -428,7 +430,7 @@ class TraceInspectController extends ControllerBase {
     }
     $build['attrs'] = [
       '#type' => 'details',
-      '#title' => $this->t('3. Attributs (@n)', ['@n' => count($attrs)]),
+      '#title' => $this->t('3. Attributs (@n)', ['@n' => $part_synthesis !== NULL ? count($part_synthesis['stats']) : count($attrs)]),
       '#open' => TRUE,
       'table' => [
         '#type' => 'table',
@@ -436,12 +438,25 @@ class TraceInspectController extends ControllerBase {
         '#rows' => $attr_rows,
         '#empty' => $this->t('Aucun attribut stocké.'),
       ],
-      'json' => [
+    ];
+    if ($part_synthesis !== NULL) {
+      $build['attrs']['parts'] = [
         '#type' => 'details',
-        '#title' => $this->t('JSON brut'),
-        '#open' => FALSE,
-        'dump' => ['#markup' => '<pre>' . htmlspecialchars(json_encode($this->truncateAttrArrays($attrs), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}', ENT_QUOTES, 'UTF-8') . '</pre>'],
-      ],
+        '#title' => $this->t('Attributs par partie (synthèse, @n parties)', ['@n' => $part_synthesis['count']]),
+        '#open' => TRUE,
+        'table' => [
+          '#type' => 'table',
+          '#header' => [$this->t('Attribut'), $this->t('Parties'), $this->t('Valeurs distinctes'), $this->t('Synthèse des valeurs')],
+          '#rows' => $this->partAttrSynthesisRows($part_synthesis['stats'], $part_synthesis['count']),
+          '#empty' => $this->t('Aucun attribut par partie.'),
+        ],
+      ];
+    }
+    $build['attrs']['json'] = [
+      '#type' => 'details',
+      '#title' => $this->t('JSON brut'),
+      '#open' => FALSE,
+      'dump' => ['#markup' => '<pre>' . htmlspecialchars(json_encode($this->truncateAttrArrays($attrs), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}', ENT_QUOTES, 'UTF-8') . '</pre>'],
     ];
 
     // 4) Style.
@@ -852,12 +867,30 @@ class TraceInspectController extends ControllerBase {
     $maps = $this->attachedMapIds($entity, 20);
 
     $attr_rows = [];
-    foreach (array_slice($attrs, 0, 30, TRUE) as $key => $value) {
-      $attr_rows[] = [
-        (string) $key,
-        $this->summarizeAttrValue($value),
-      ];
+    $part_synthesis = $this->partAttrStats($attrs);
+    if ($part_synthesis !== NULL) {
+      // Trace groupée : synthèse par attribut d'origine (même lecture
+      // que "Analyser les attributs" à l'import), pas les clés _*.
+      foreach (array_slice($part_synthesis['stats'], 0, 30, TRUE) as $key => $stat) {
+        $top = [];
+        foreach (array_slice($stat['distinct'], 0, 4, TRUE) as $val => $count) {
+          $top[] = ($val === '' ? '(vide)' : $val) . ' ×' . $count;
+        }
+        $attr_rows[] = [
+          (string) $key,
+          $stat['total'] . '/' . $part_synthesis['count'] . ' parties' . ($top !== [] ? ' — ' . implode(', ', $top) : ''),
+        ];
+      }
     }
+    else {
+      foreach (array_slice($attrs, 0, 30, TRUE) as $key => $value) {
+        $attr_rows[] = [
+          (string) $key,
+          $this->summarizeAttrValue($value),
+        ];
+      }
+    }
+    $attr_total = $part_synthesis !== NULL ? count($part_synthesis['stats']) : count($attrs);
 
     $content = [
       '#type' => 'container',
@@ -885,7 +918,9 @@ class TraceInspectController extends ControllerBase {
       ],
       'attrs' => [
         '#type' => 'table',
-        '#caption' => $this->t('Attributs (@shown/@total)', ['@shown' => count($attr_rows), '@total' => count($attrs)]),
+        '#caption' => $part_synthesis !== NULL
+          ? $this->t('Attributs par partie (@shown/@total, @n parties)', ['@shown' => count($attr_rows), '@total' => $attr_total, '@n' => $part_synthesis['count']])
+          : $this->t('Attributs (@shown/@total)', ['@shown' => count($attr_rows), '@total' => $attr_total]),
         '#header' => [$this->t('Clé'), $this->t('Valeur')],
         '#rows' => $attr_rows,
         '#empty' => $this->t('Aucun attribut stocké.'),
@@ -1280,9 +1315,11 @@ class TraceInspectController extends ControllerBase {
   /**
    * Résumé d'une valeur d'attribut pour affichage (tableaux fusionnés).
    *
-   * Les tableaux parallèles des fonds fusionnés (_part_labels à N entrées…)
-   * ne sont jamais dumpés en entier : "[N éléments, ex. …]" suffit au
-   * contrôle (le détail par ligne vit sur la carte).
+   * Les tableaux parallèles des traces groupées (_part_labels à N
+   * entrées…) ne sont jamais dumpés en entier : "[N éléments, ex. …]"
+   * suffit au contrôle (le détail par partie vit dans la synthèse
+   * dédiée + sur la carte). Pour _part_attrs (tableau de dicts), affiche
+   * les clés d'origine plutôt que "…".
    */
   protected function summarizeAttrValue(mixed $value): string {
     if (is_scalar($value) || $value === NULL) {
@@ -1290,6 +1327,20 @@ class TraceInspectController extends ControllerBase {
     }
     if (is_array($value)) {
       $n = count($value);
+      if ($n > 0 && $this->isPartAttrsArray($value)) {
+        $keys = [];
+        foreach ($value as $part) {
+          if (!is_array($part)) {
+            continue;
+          }
+          foreach (array_keys($part) as $k) {
+            $keys[(string) $k] = TRUE;
+          }
+        }
+        $names = array_keys($keys);
+        sort($names);
+        return '[' . $n . ' parties : ' . implode(', ', array_slice($names, 0, 8)) . (count($names) > 8 ? ', …' : '') . ']';
+      }
       if ($n > 25) {
         $head = [];
         foreach (array_slice($value, 0, 5) as $item) {
@@ -1300,6 +1351,140 @@ class TraceInspectController extends ControllerBase {
       return (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     }
     return gettype($value);
+  }
+
+  /**
+   * Détecte un tableau _part_attrs (liste de dicts de propriétés).
+   */
+  protected function isPartAttrsArray(array $value): bool {
+    $checked = 0;
+    foreach ($value as $item) {
+      if (!is_array($item)) {
+        return FALSE;
+      }
+      $checked++;
+      if ($checked >= 3) {
+        break;
+      }
+    }
+    return $checked > 0;
+  }
+
+  /**
+   * Synthèse des attributs d'origine d'une trace groupée.
+   *
+   * Regroupe les entrées de attrs._part_attrs (1 dict par partie, imports
+   * "couches" / "fond fusionné") en stats par attribut — même présentation
+   * que "Analyser les attributs" du formulaire d'import.
+   *
+   * @return array{count: int, stats: array<string, array{total: int, nulls: int, distinct: array<string, int>, truncated: bool}>}|null
+   *   NULL quand la trace n'est pas groupée (pas de _part_attrs).
+   */
+  protected function partAttrStats(array $attrs): ?array {
+    $parts = $attrs['_part_attrs'] ?? NULL;
+    if (!is_array($parts) || $parts === []) {
+      return NULL;
+    }
+    $stats = [];
+    $count = 0;
+    foreach ($parts as $part) {
+      if (!is_array($part)) {
+        continue;
+      }
+      $count++;
+      foreach ($part as $key => $val) {
+        $key = (string) $key;
+        if ($key === '') {
+          continue;
+        }
+        if (!isset($stats[$key])) {
+          $stats[$key] = ['total' => 0, 'nulls' => 0, 'distinct' => [], 'truncated' => FALSE];
+        }
+        $stat = &$stats[$key];
+        if ($val === NULL) {
+          $stat['nulls']++;
+          unset($stat);
+          continue;
+        }
+        $stat['total']++;
+        $vkey = is_scalar($val) ? (string) $val : '(non-scalaire)';
+        if (strlen($vkey) > 120) {
+          $vkey = substr($vkey, 0, 120) . '…';
+        }
+        if (isset($stat['distinct'][$vkey])) {
+          $stat['distinct'][$vkey]++;
+        }
+        elseif (count($stat['distinct']) < 100) {
+          $stat['distinct'][$vkey] = 1;
+        }
+        else {
+          $stat['truncated'] = TRUE;
+        }
+        unset($stat);
+      }
+    }
+    if ($stats === [] || $count === 0) {
+      return NULL;
+    }
+    foreach ($stats as &$stat) {
+      arsort($stat['distinct']);
+    }
+    unset($stat);
+    ksort($stats);
+    return ['count' => $count, 'stats' => $stats];
+  }
+
+  /**
+   * Libellé compact de la colonne Attributs (liste + détail fichier).
+   *
+   * Traces groupées : "67 parties : fid, valeur_km, …" (clés d'origine).
+   * Traces simples : "13 : fid, revetement, …" (clés stockées).
+   *
+   * @return string|\Stringable
+   *   Le libellé (traduit "—" si vide).
+   */
+  protected function partAttrsLabel(array $attrs): string|\Stringable {
+    $synthesis = $this->partAttrStats($attrs);
+    if ($synthesis !== NULL) {
+      $keys = array_keys($synthesis['stats']);
+      return $synthesis['count'] . ' parties : ' . implode(', ', array_slice($keys, 0, 5)) . (count($keys) > 5 ? '…' : '');
+    }
+    $keys = array_keys($attrs);
+    return count($keys) > 0
+      ? count($keys) . ' : ' . implode(', ', array_slice($keys, 0, 5)) . (count($keys) > 5 ? '…' : '')
+      : $this->t('—');
+  }
+
+  /**
+   * Lignes de la synthèse par partie (tableau de la fiche de contrôle).
+   *
+   * @param array<string, array{total: int, nulls: int, distinct: array<string, int>, truncated: bool}> $stats
+   *
+   * @return array
+   *   Lignes [attribut, parties, distinctes, exemples].
+   */
+  protected function partAttrSynthesisRows(array $stats, int $count): array {
+    $rows = [];
+    foreach ($stats as $attr => $stat) {
+      $top = [];
+      foreach (array_slice($stat['distinct'], 0, 8, TRUE) as $val => $c) {
+        $top[] = ($val === '' ? '(vide)' : $val) . ' ×' . $c;
+      }
+      if (count($stat['distinct']) > 8) {
+        $top[] = '…';
+      }
+      $distinct = (string) count($stat['distinct']);
+      if (!empty($stat['truncated'])) {
+        $distinct .= ' (100 premières)';
+      }
+      $rows[] = [
+        (string) $attr,
+        $stat['total'] . '/' . $count . ($stat['nulls'] ? ' (' . $stat['nulls'] . ' nulles)' : ''),
+        $distinct,
+        implode(', ', $top),
+      ];
+    }
+    return $rows;
   }
 
   /**

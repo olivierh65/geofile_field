@@ -1,4 +1,9 @@
 services:
+  geofile_field.gpkg_converter:
+    class: Drupal\geofile_field\Gpkg\GpkgToGeoJson
+    arguments:
+      - '@file_system'
+      - '@geofield.geophp'
   geofile_field.importer:
     class: Drupal\geofile_field\Service\GeofileImporter
     arguments:
@@ -7,3 +12,4 @@ services:
       - '@file_system'
       - '@geofield.geophp'
       - '@file.usage'
+      - '@geofile_field.gpkg_converter'

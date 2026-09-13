@@ -443,6 +443,10 @@ class TraceController extends ControllerBase {
         $targetIds[] = $tid;
       }
     }
+    $override = $this->requestedTargetIds($request);
+    if ($override !== NULL) {
+      $targetIds = $override;
+    }
     if ($targetIds === []) {
       return new JsonResponse([
         'nid' => (int) $node->id(),
@@ -524,6 +528,10 @@ class TraceController extends ControllerBase {
         $targetIds[] = $tid;
       }
     }
+    $override = $this->requestedTargetIds($request);
+    if ($override !== NULL) {
+      $targetIds = $override;
+    }
     if ($targetIds === []) {
       return new JsonResponse(['nid' => (int) $node->id(), 'fid' => $file, 'traces' => []]);
     }
@@ -560,11 +568,20 @@ class TraceController extends ControllerBase {
           $style = $decoded;
         }
       }
+      $attrs = [];
+      $rawAttrs = $trace->get('attrs')->value;
+      if (is_string($rawAttrs) && $rawAttrs !== '') {
+        $decoded = json_decode($rawAttrs, TRUE);
+        if (is_array($decoded)) {
+          $attrs = $decoded;
+        }
+      }
       $traces[] = [
         'id' => (int) $trace->id(),
         'label' => $trace->label(),
         'geom_type' => $trace->get('geom_type')->value,
         'style' => $style,
+        'attrs' => $attrs,
         'revision_id' => (int) $trace->getRevisionId(),
       ];
     }
@@ -631,6 +648,12 @@ class TraceController extends ControllerBase {
 
   /**
    * Builds a paginated GeoJSON collection for one kind + bbox.
+   *
+   * Preview support: when the "tids" query parameter is present (node
+   * edit preview, unsaved selection), its IDs replace the node's saved
+   * references — the map shows exactly the in-memory selection without
+   * saving the node. An explicitly empty list shows nothing. Absent
+   * parameter = historic behavior (saved references).
    */
   protected function bboxCollection(Request $request, NodeInterface $node, string $kind, int $defaultPageSize): JsonResponse {
     if (!$node->access('view', $this->currentUserService)) {
@@ -649,6 +672,10 @@ class TraceController extends ControllerBase {
       if ($tid > 0) {
         $targetIds[] = $tid;
       }
+    }
+    $override = $this->requestedTargetIds($request);
+    if ($override !== NULL) {
+      $targetIds = $override;
     }
     if ($targetIds === []) {
       return $this->emptyCollection($node, $kind, 0, 0, $defaultPageSize, NULL);
@@ -713,6 +740,30 @@ class TraceController extends ControllerBase {
     $response = new JsonResponse($payload);
     $response->headers->set('Cache-Control', 'private, max-age=60');
     return $response;
+  }
+
+  /**
+   * Explicit trace ID pool from the "tids" query parameter.
+   *
+   * @return int[]|null
+   *   NULL when the parameter is absent (use the node's saved references),
+   *   otherwise the sanitized ID list (possibly empty = empty selection).
+   */
+  protected function requestedTargetIds(Request $request): ?array {
+    if (!$request->query->has('tids')) {
+      return NULL;
+    }
+    $tids = [];
+    foreach (explode(',', (string) $request->query->get('tids', '')) as $raw) {
+      $raw = trim($raw);
+      if ($raw !== '' && ctype_digit($raw) && (int) $raw > 0) {
+        $tids[] = (int) $raw;
+        if (count($tids) >= 5000) {
+          break;
+        }
+      }
+    }
+    return array_values(array_unique($tids));
   }
 
   /**

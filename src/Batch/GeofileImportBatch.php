@@ -47,6 +47,55 @@ class GeofileImportBatch {
   }
 
   /**
+   * Imports a whole file mixing grouped points and single traces.
+   *
+   * Single operation (no chunking): one GPKG table (or the whole file for
+   * GeoJSON) becomes one MultiPoint trace for its points, while lines and
+   * polygons become one trace per feature (grouping them only yields
+   * stacked, indistinguishable entities). Used for the "layered" import
+   * mode: point clouds stay grouped instead of exploding into one trace
+   * per feature.
+   *
+   * @param int $fid
+   *   Source archive file ID.
+   * @param int|null $nid
+   *   Map node ID to attach the created traces to, or NULL (library only).
+   * @param string $kind
+   *   Trace kind (typically editable trace).
+   * @param array $context
+   *   Batch context.
+   */
+  public static function processLayered(int $fid, ?int $nid, string $kind, ?string $crs, array $options, array &$context): void {
+    if (!isset($context['results']['imported'])) {
+      $context['results']['imported'] = 0;
+      $context['results']['skipped'] = 0;
+      $context['results']['trace_ids'] = [];
+    }
+    /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
+    $importer = \Drupal::service('geofile_field.importer');
+    $file = \Drupal::entityTypeManager()->getStorage('file')->load($fid);
+    $outcome = $importer->importLayered($file, $kind, [], $crs, $options);
+    $context['results']['imported'] = count($outcome['trace_ids']);
+    $context['results']['skipped'] = $outcome['skipped'];
+    $context['results']['trace_ids'] = $outcome['trace_ids'];
+    $context['results']['merged'] = $outcome['merged'];
+    $context['results']['layers'] = $outcome['layers'];
+    $context['results']['single'] = $outcome['single'] ?? 0;
+    if ($nid !== NULL) {
+      $node = \Drupal::entityTypeManager()->getStorage('node')->load($nid);
+      if ($node instanceof \Drupal\node\NodeInterface && $node->hasField('field_geofile_traces')) {
+        foreach ($outcome['trace_ids'] as $tid) {
+          $node->get('field_geofile_traces')->appendItem(['target_id' => $tid]);
+        }
+        $node->setNewRevision(TRUE);
+        $node->setRevisionLogMessage(t('Attached @n layered trace(s).', ['@n' => count($outcome['trace_ids'])]));
+        $node->save();
+      }
+    }
+    $context['message'] = t('Grouped @n points into @l layer trace(s), @s single line/polygon trace(s).', ['@n' => $outcome['merged'], '@l' => $outcome['layers'], '@s' => $outcome['single'] ?? 0]);
+  }
+
+  /**
    * Final operation: reports the import outcome.
    */
   public static function finish(int $fid, ?int $nid, array &$context): void {

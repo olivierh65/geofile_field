@@ -13,16 +13,19 @@ use Drupal\file\FileUsage\FileUsageInterface;
 use Drupal\geofile_field\Crs\GeofileProjection;
 use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\GeoJsonStreamReader;
+use Drupal\geofile_field\Gpkg\GpkgToGeoJson;
 use Drupal\geofield\GeoPHP\GeoPHPInterface;
 use Drupal\node\NodeInterface;
 
 /**
- * Imports GeoJSON files into Geofile trace entities.
+ * Imports GeoJSON / GeoPackage files into Geofile trace entities.
  *
  * One feature = one revisionable trace entity. Files are parsed in
  * streaming mode (no full json_decode of the blob) so 20-50 MB files
- * stay within a bounded memory peak. The source file is kept as a
- * permanent archive and referenced from each trace.
+ * stay within a bounded memory peak. .gpkg files are first converted
+ * to a cached GeoJSON (GpkgToGeoJson) so the same pipeline applies.
+ * The source file is kept as a permanent archive and referenced from
+ * each trace.
  */
 class GeofileImporter {
 
@@ -39,7 +42,22 @@ class GeofileImporter {
     protected FileSystemInterface $fileSystem,
     protected GeoPHPInterface $geoPhp,
     protected FileUsageInterface $fileUsage,
+    protected ?GpkgToGeoJson $gpkgConverter = NULL,
   ) {}
+
+  /**
+   * Readable URI for a source file.
+   *
+   * GeoJSON files pass through; .gpkg files are converted once to a
+   * cached GeoJSON so every downstream reader (inspect, chunks, merged)
+   * stays unchanged.
+   */
+  protected function readableUri(File $file): string {
+    if ($this->gpkgConverter !== NULL && GpkgToGeoJson::isGpkg($file)) {
+      return $this->gpkgConverter->readableUri($file);
+    }
+    return $file->getFileUri();
+  }
 
   /**
    * Detects the canonical CRS of a GeoJSON file.
@@ -55,7 +73,7 @@ class GeofileImporter {
    *   storing native coordinates as lon/lat would misplace every trace).
    */
   public function detectFileCrs(File $file): string {
-    $raw = GeoJsonStreamReader::detectCrs($file->getFileUri());
+    $raw = GeoJsonStreamReader::detectCrs($this->readableUri($file));
     return GeofileProjection::canonicalName(GeofileProjection::normalize($raw));
   }
 
@@ -65,24 +83,38 @@ class GeofileImporter {
    * @param \Drupal\file\Entity\File $file
    *   The uploaded file entity.
    *
-   * @return array{count: int, types: array<string, int>, crs: string, crs_raw: string|null}
-   *   Feature count, geometry type histogram and detected CRS.
+   * @return array{count: int, types: array<string, int>, crs: string, crs_raw: string|null, crs_values: array<string, int>}
+   *   Feature count, geometry type histogram, detected file-level CRS and
+   *   per-feature CRS histogram (legacy "crs" members, e.g. converted
+   *   multi-CRS GeoPackage; empty for plain GeoJSON).
    *
    * @throws \RuntimeException
    *   If the file is not a readable FeatureCollection or declares an
    *   unsupported CRS.
    */
   public function inspect(File $file): array {
-    $uri = $file->getFileUri();
+    $uri = $this->readableUri($file);
     $handle = GeoJsonStreamReader::open($uri);
     try {
       $count = 0;
       $types = [];
       $attrStats = [];
+      $crsValues = [];
       foreach (GeoJsonStreamReader::readFeatures($handle) as $feature) {
         $count++;
         $geomType = $feature['geometry']['type'] ?? '?';
         $types[$geomType] = ($types[$geomType] ?? 0) + 1;
+        if (isset($feature['crs'])) {
+          // Support validé à l'import (feature ignorée sinon) : ici on
+          // recense pour l'affichage, sans refuser le fichier.
+          try {
+            $code = GeofileProjection::canonicalName(GeofileProjection::normalize(GeofileProjection::rawName($feature['crs'])));
+          }
+          catch (\RuntimeException) {
+            $code = (string) (GeofileProjection::rawName($feature['crs']) ?? '?');
+          }
+          $crsValues[$code] = ($crsValues[$code] ?? 0) + 1;
+        }
         $props = (isset($feature['properties']) && is_array($feature['properties'])) ? $feature['properties'] : [];
         foreach ($props as $key => $val) {
           $key = (string) $key;
@@ -127,7 +159,8 @@ class GeofileImporter {
     // CRS refusé tôt si non supporté (aucun stockage natif silencieux).
     $crs_raw = GeoJsonStreamReader::detectCrs($uri);
     $crs = GeofileProjection::canonicalName(GeofileProjection::normalize($crs_raw));
-    return ['count' => $count, 'types' => $types, 'crs' => $crs, 'crs_raw' => $crs_raw, 'attrs' => $attrStats];
+    arsort($crsValues);
+    return ['count' => $count, 'types' => $types, 'crs' => $crs, 'crs_raw' => $crs_raw, 'crs_values' => $crsValues, 'attrs' => $attrStats];
   }
 
   /**
@@ -330,7 +363,7 @@ class GeofileImporter {
     if (function_exists('set_time_limit')) {
       @set_time_limit(300);
     }
-    $handle = GeoJsonStreamReader::open($file->getFileUri());
+    $handle = GeoJsonStreamReader::open($this->readableUri($file));
     $imported = 0;
     $skipped = 0;
     $traceIds = [];
@@ -400,7 +433,7 @@ class GeofileImporter {
       }
     }
 
-    $handle = GeoJsonStreamReader::open($file->getFileUri());
+    $handle = GeoJsonStreamReader::open($this->readableUri($file));
     $imported = 0;
     $skipped = 0;
     $traceIds = [];
@@ -442,6 +475,50 @@ class GeofileImporter {
       'trace_ids' => $traceIds,
       'done' => $done ?? TRUE,
     ];
+  }
+
+  /**
+   * Attributs d'origine conservés par partie groupée (import couche/fond).
+   *
+   * Les imports groupés (importLayered()/importMerged()) fusionnent N
+   * features en UNE trace : sans ce tableau parallèle, les propriétés
+   * GeoJSON d'origine seraient perdues (seuls _part_labels/_part_styles
+   * survivaient). Chaque entrée = les propriétés assainies d'une feature
+   * (alignée sur _part_labels/_part_styles, une entrée par partie
+   * conservée), exposées telles quelles dans properties._part_attrs et
+   * ré-éclatées côté carte en feature.properties par partie.
+   *
+   * @param array $props
+   *   Propriétés brutes de la feature (décodées GeoJSON / ligne SQLite).
+   *
+   * @return array
+   *   Propriétés JSON-sûres (scalaires/null/tableaux simples, chaînes
+   *   tronquées), sans la clé interne _gpkg_layer (déjà portée par _layer).
+   */
+  protected function sanitizePartAttrs(array $props): array {
+    $out = [];
+    foreach ($props as $key => $value) {
+      $key = (string) $key;
+      if ($key === '' || $key === '_gpkg_layer') {
+        continue;
+      }
+      if ($value === NULL || is_scalar($value)) {
+        $out[$key] = is_string($value) && strlen($value) > 1000
+          ? mb_substr($value, 0, 1000) . '…[tronqué]'
+          : $value;
+      }
+      elseif (is_array($value)) {
+        $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (is_string($encoded) && strlen($encoded) <= 5000) {
+          $out[$key] = $value;
+        }
+        else {
+          $out[$key] = '[objet/tableau volumineux, voir le fichier source]';
+        }
+      }
+      // Objets/ressources : ignorés (non JSON-sûrs).
+    }
+    return $out;
   }
 
   /**
@@ -488,9 +565,10 @@ class GeofileImporter {
     if ($options['default_style'] !== []) {
       $styleDefaults = $options['default_style'];
     }
-    $handle = GeoJsonStreamReader::open($file->getFileUri());
+    $handle = GeoJsonStreamReader::open($this->readableUri($file));
     $parts = [];
     $partLabels = [];
+    $partAttrs = [];
     $partStyleIdx = [];
     $palette = [];
     $paletteMap = [];
@@ -507,6 +585,19 @@ class GeofileImporter {
           $skipped++;
           unset($feature);
           continue;
+        }
+        // Surcharge CRS au niveau feature (GPKG multi-CRS converti) sinon
+        // fichier. CRS non supporté = feature ignorée (comptée "skipped").
+        $featureEpsg = $fromEpsg;
+        if (isset($feature['crs'])) {
+          try {
+            $featureEpsg = GeofileProjection::normalize(GeofileProjection::rawName($feature['crs']));
+          }
+          catch (\RuntimeException) {
+            $skipped++;
+            unset($feature);
+            continue;
+          }
         }
         $geometry = $feature['geometry'] ?? NULL;
         $type = is_array($geometry) ? ($geometry['type'] ?? '') : '';
@@ -529,7 +620,7 @@ class GeofileImporter {
         }
         foreach ($lines as $line) {
           // Reprojection AVANT WKT + bbox (stockage systématique 4326).
-          $line = GeofileProjection::reprojectPositions($line, $fromEpsg);
+          $line = GeofileProjection::reprojectPositions($line, $featureEpsg);
           if (!is_array($line)) {
             continue;
           }
@@ -541,8 +632,10 @@ class GeofileImporter {
           $merged++;
           $this->expandBbox($line, $minx, $miny, $maxx, $maxy);
           // Données par partie, alignées sur les parties conservées
-          // (label + index de palette, jamais pour les lignes écartées).
+          // (label + attributs d'origine + index de palette, jamais pour
+          // les lignes écartées).
           $partLabels[] = $this->buildLabel($props, $options);
+          $partAttrs[] = $this->sanitizePartAttrs($props);
           $lineStyle = $this->resolveImportStyle($props, $options, $styleDefaults);
           $hash = json_encode($lineStyle, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
           if (!isset($paletteMap[$hash])) {
@@ -579,6 +672,7 @@ class GeofileImporter {
       '_merged_count' => $merged,
       '_merged_from' => $file->getFilename(),
       '_part_labels' => $partLabels,
+      '_part_attrs' => $partAttrs,
     ];
     // Palette omise si uniforme (toutes les parties au style de la trace).
     if (!(count($palette) === 1 && $palette[0] == $styleDefaults)) {
@@ -600,7 +694,7 @@ class GeofileImporter {
       'attrs' => json_encode($merged_attrs, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'style' => json_encode($styleDefaults, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'source_file' => $file->id(),
-      'source_format' => 'geojson',
+      'source_format' => GpkgToGeoJson::sourceFormat($file),
     ]);
     $trace->setRevisionLogMessage($this->t('Imported merged (@n lines) from @file.', [
       '@n' => $merged,
@@ -612,6 +706,331 @@ class GeofileImporter {
       'merged' => $merged,
       'skipped' => $skipped,
     ];
+  }
+
+  /**
+   * Imports a file mixing grouped points and single lines/polygons.
+   *
+   * One SQLite table of a GeoPackage (or the whole file for GeoJSON) =
+   * one trace for its Point features (single MultiPoint), so point clouds
+   * stay manageable (40 points = 1 checkbox, 1 panel entry). Each kept
+   * point contributes its label, attributes and style to parallel _part_*
+   * arrays, exactly like importMerged(), so the map shows per-part names
+   * without exploding the trace list. The whole point layer moves/edits
+   * as one unit on the map.
+   *
+   * LineString/MultiLineString and Polygon/MultiPolygon features are
+   * deliberately NOT grouped (grouping them produces stacked,
+   * indistinguishable entities) : each becomes its own editable trace
+   * via createTrace(), with flat attributes, exactly like the standard
+   * one-feature-per-entity import.
+   *
+   * Streaming: WKT fragments accumulate per point group (memory ~ file
+   * size, not entities). The kind stays editable (typically KIND_TRACE).
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   Source GeoJSON/GeoPackage file.
+   * @param string $kind
+   *   Trace kind (typically GeofileTrace::KIND_TRACE).
+   * @param array $styleDefaults
+   *   Leaflet style stored on each created trace.
+   * @param string|null $crs
+   *   Canonical CRS or raw declared name. NULL = detect from file header.
+   * @param array $options
+   *   Import options (see normalizeImportOptions()): filter, style_attr,
+   *   label_attrs apply per feature before grouping.
+   *
+   * @return array{trace_ids: int[], layers: int, merged: int, single: int, skipped: int}
+   *   Created trace IDs (grouped point traces first, then single
+   *   line/polygon traces), point-group count, grouped point count,
+   *   single trace count, skipped count.
+   *
+   * @throws \RuntimeException
+   *   If the file holds no usable geometry or declares an unsupported CRS.
+   */
+  public function importLayered(File $file, string $kind, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
+    $fromEpsg = $this->resolveEpsg($crs, $file);
+    $options = self::normalizeImportOptions($options);
+    if ($options['default_style'] !== []) {
+      $styleDefaults = $options['default_style'];
+    }
+    $fallbackLayer = mb_substr(pathinfo($file->getFilename(), PATHINFO_FILENAME), 0, 255);
+    $handle = GeoJsonStreamReader::open($this->readableUri($file));
+    // Groups keyed by layer: layer = _gpkg_layer property (converted
+    // GeoPackage) or file name (plain GeoJSON). POINTS ONLY: lines and
+    // polygons are stored as single traces (see below), grouping them
+    // only yields stacked, indistinguishable entities.
+    $groups = [];
+    $singleIds = [];
+    $singlesByLayer = [];
+    $skipped = 0;
+    try {
+      foreach (GeoJsonStreamReader::readFeatures($handle) as $feature) {
+        $props = (isset($feature['properties']) && is_array($feature['properties'])) ? $feature['properties'] : [];
+        if (!$this->passesFilter($props, $options)) {
+          $skipped++;
+          unset($feature);
+          continue;
+        }
+        $featureEpsg = $fromEpsg;
+        if (isset($feature['crs'])) {
+          try {
+            $featureEpsg = GeofileProjection::normalize(GeofileProjection::rawName($feature['crs']));
+          }
+          catch (\RuntimeException) {
+            $skipped++;
+            unset($feature);
+            continue;
+          }
+        }
+        $geometry = $feature['geometry'] ?? NULL;
+        $type = is_array($geometry) ? ($geometry['type'] ?? '') : '';
+        $coords = is_array($geometry) ? ($geometry['coordinates'] ?? NULL) : NULL;
+        $family = match ($type) {
+          'Point', 'MultiPoint' => 'points',
+          'LineString', 'MultiLineString' => 'lines',
+          'Polygon', 'MultiPolygon' => 'polygons',
+          default => NULL,
+        };
+        if ($family === NULL || !is_array($coords)) {
+          $skipped++;
+          unset($feature);
+          continue;
+        }
+        $layer = isset($props['_gpkg_layer']) && is_scalar($props['_gpkg_layer']) && trim((string) $props['_gpkg_layer']) !== ''
+          ? mb_substr(trim((string) $props['_gpkg_layer']), 0, 255)
+          : $fallbackLayer;
+        if ($family !== 'points') {
+          // Lines and polygons: one editable trace per feature (flat
+          // attributes, like the standard import). createTrace() re-applies
+          // the filter and the per-feature CRS override (idempotent here).
+          $single = $this->createTrace($feature, $file, $kind, $styleDefaults, $fromEpsg, $options);
+          if ($single !== NULL) {
+            $singleIds[] = (int) $single->id();
+            $singlesByLayer[$layer] = TRUE;
+          }
+          else {
+            $skipped++;
+          }
+          unset($feature, $single);
+          continue;
+        }
+        $key = $layer;
+        if (!isset($groups[$key])) {
+          $groups[$key] = [
+            'layer' => $layer,
+            'family' => $family,
+            'epsg' => $featureEpsg,
+            'parts' => [],
+            'partLabels' => [],
+            'partAttrs' => [],
+            'partStyleIdx' => [],
+            'palette' => [],
+            'paletteMap' => [],
+            'count' => 0,
+            'minx' => INF,
+            'miny' => INF,
+            'maxx' => -INF,
+            'maxy' => -INF,
+          ];
+        }
+        $group = &$groups[$key];
+        $fragments = $this->geometryToWktFragments($type, $coords, $featureEpsg);
+        if ($fragments === []) {
+          $skipped++;
+          unset($group, $feature);
+          continue;
+        }
+        $label = $this->buildLabel($props, $options);
+        $cleanAttrs = $this->sanitizePartAttrs($props);
+        $style = $this->resolveImportStyle($props, $options, $styleDefaults);
+        $hash = json_encode($style, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (!isset($group['paletteMap'][$hash])) {
+          $group['paletteMap'][$hash] = count($group['palette']);
+          $group['palette'][] = $style;
+        }
+        $styleIdx = $group['paletteMap'][$hash];
+        foreach ($fragments as $fragment) {
+          $group['parts'][] = $fragment['wkt'];
+          $group['partLabels'][] = $label;
+          $group['partAttrs'][] = $cleanAttrs;
+          $group['partStyleIdx'][] = $styleIdx;
+          $group['count']++;
+          $this->expandBbox($fragment['positions'], $group['minx'], $group['miny'], $group['maxx'], $group['maxy']);
+        }
+        unset($group, $feature);
+      }
+    }
+    finally {
+      fclose($handle);
+    }
+    if ($groups === [] && $singleIds === []) {
+      throw new \RuntimeException('No usable geometry found in this file.');
+    }
+    // A point group shares its layer name with single line/polygon traces
+    // of the same layer: suffix it so entries stay distinct
+    // ("Matin 2026 (points)").
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    $traceIds = [];
+    $merged = 0;
+    foreach ($groups as $group) {
+      if ($group['parts'] === [] || !is_finite($group['minx'])) {
+        $skipped += $group['count'];
+        continue;
+      }
+      $wkt = 'MULTIPOINT (' . implode(',', $group['parts']) . ')';
+      try {
+        $geom = $this->geoPhp->load($wkt, 'wkt');
+      }
+      catch (\Exception) {
+        $geom = NULL;
+      }
+      if ($geom === NULL) {
+        $skipped += $group['count'];
+        continue;
+      }
+      $traceLabel = $group['layer'];
+      if (isset($singlesByLayer[$group['layer']])) {
+        $traceLabel .= ' (points)';
+      }
+      $attrs = [
+        '_layer' => $group['layer'],
+        '_merged_count' => $group['count'],
+        '_merged_from' => $file->getFilename(),
+        '_part_labels' => $group['partLabels'],
+        '_part_attrs' => $group['partAttrs'],
+      ];
+      if (!(count($group['palette']) === 1 && $group['palette'][0] == $styleDefaults)) {
+        $attrs['_part_palette'] = $group['palette'];
+        $attrs['_part_styles'] = $group['partStyleIdx'];
+      }
+      /** @var \Drupal\geofile_field\Entity\GeofileTrace $trace */
+      $trace = $storage->create([
+        'label' => mb_substr($traceLabel !== '' ? $traceLabel : $file->getFilename(), 0, 255),
+        'kind' => $kind,
+        'crs' => GeofileProjection::canonicalName($group['epsg']),
+        'geom_wkt' => $geom->out('wkt'),
+        'geom_type' => $geom->getGeomType(),
+        'bbox_minx' => $group['minx'],
+        'bbox_miny' => $group['miny'],
+        'bbox_maxx' => $group['maxx'],
+        'bbox_maxy' => $group['maxy'],
+        'attrs' => json_encode($attrs, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        'style' => json_encode($styleDefaults, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        'source_file' => $file->id(),
+        'source_format' => GpkgToGeoJson::sourceFormat($file),
+      ]);
+      $trace->setRevisionLogMessage($this->t('Imported layer "@layer" (@n features) from @file.', [
+        '@layer' => $group['layer'],
+        '@n' => $group['count'],
+        '@file' => $file->getFilename(),
+      ]));
+      $trace->save();
+      $traceIds[] = (int) $trace->id();
+      $merged += $group['count'];
+      unset($trace, $geom);
+    }
+    if ($traceIds === [] && $singleIds === []) {
+      throw new \RuntimeException('No usable geometry found in this file.');
+    }
+    return [
+      'trace_ids' => array_merge($traceIds, $singleIds),
+      'layers' => count($traceIds),
+      'merged' => $merged,
+      'single' => count($singleIds),
+      'skipped' => $skipped,
+    ];
+  }
+
+  /**
+   * Splits one GeoJSON geometry into WKT fragments + flat positions.
+   *
+   * Points (and each point of a MultiPoint) become one "x y" fragment,
+   * lines one "(x y,…)" fragment, polygons one "((ring),(ring))" fragment
+   * (extra WKT nesting is added by the caller per family). Coordinates
+   * are reprojected to EPSG:4326 first. Fragments without enough valid
+   * positions are dropped, so the returned list may be shorter than the
+   * input (or empty).
+   *
+   * @return array<int, array{wkt: string, positions: array}>
+   *   One entry per kept part, positions flattened for bbox expansion.
+   */
+  protected function geometryToWktFragments(string $type, mixed $coords, int $fromEpsg): array {
+    $out = [];
+    $lists = match ($type) {
+      'Point' => [$coords],
+      'MultiPoint' => is_array($coords) ? $coords : [],
+      'LineString' => [$coords],
+      'MultiLineString' => is_array($coords) ? $coords : [],
+      'Polygon' => [$coords],
+      'MultiPolygon' => is_array($coords) ? $coords : [],
+      default => [],
+    };
+    foreach ($lists as $list) {
+      if (!is_array($list)) {
+        continue;
+      }
+      if ($type === 'Point' || $type === 'MultiPoint') {
+        $pos = GeofileProjection::reprojectPositions($list, $fromEpsg);
+        $fragment = $this->positionToWkt($pos);
+        if ($fragment !== NULL) {
+          $out[] = ['wkt' => $fragment, 'positions' => [$pos]];
+        }
+        continue;
+      }
+      if ($type === 'Polygon' || $type === 'MultiPolygon') {
+        $rings = [];
+        $flat = [];
+        foreach ($list as $ring) {
+          if (!is_array($ring)) {
+            continue;
+          }
+          $reprojected = GeofileProjection::reprojectPositions($ring, $fromEpsg);
+          if (!is_array($reprojected)) {
+            continue;
+          }
+          $ringWkt = $this->positionsToWkt($reprojected);
+          if ($ringWkt === NULL) {
+            continue;
+          }
+          $rings[] = '(' . $ringWkt . ')';
+          foreach ($reprojected as $pos) {
+            $flat[] = $pos;
+          }
+        }
+        if ($rings !== []) {
+          $out[] = ['wkt' => '(' . implode(',', $rings) . ')', 'positions' => $flat];
+        }
+        continue;
+      }
+      // LineString / MultiLineString.
+      $reprojected = GeofileProjection::reprojectPositions($list, $fromEpsg);
+      if (!is_array($reprojected)) {
+        continue;
+      }
+      $lineWkt = $this->positionsToWkt($reprojected);
+      if ($lineWkt !== NULL) {
+        $out[] = ['wkt' => $lineWkt, 'positions' => $reprojected];
+      }
+    }
+    return $out;
+  }
+
+  /**
+   * Converts one [x, y(, z)] position to a WKT fragment.
+   *
+   * @return string|null
+   *   "x y[ z]" fragment, or NULL when invalid.
+   */
+  protected function positionToWkt(mixed $pos): ?string {
+    if (!is_array($pos) || count($pos) < 2 || !is_numeric($pos[0]) || !is_numeric($pos[1])) {
+      return NULL;
+    }
+    $pair = (string) (float) $pos[0] . ' ' . (string) (float) $pos[1];
+    if (isset($pos[2]) && is_numeric($pos[2])) {
+      $pair .= ' ' . (string) (float) $pos[2];
+    }
+    return $pair;
   }
 
   /**
@@ -757,9 +1176,17 @@ class GeofileImporter {
     $file->delete();
     // Physical cleanup only when nothing else uses the file (traces use
     // entity_reference, not file usage, so usages here mean other modules).
+    // SQLite sidecars (-shm/-wal/-journal) of GeoPackages go with it.
     try {
       if (empty($this->fileUsage->listUsage($file))) {
         $this->fileSystem->delete($uri);
+        foreach (['-shm', '-wal', '-journal'] as $suffix) {
+          try {
+            $this->fileSystem->delete($uri . $suffix);
+          }
+          catch (\Exception) {
+          }
+        }
       }
     }
     catch (\Exception) {
@@ -827,7 +1254,7 @@ class GeofileImporter {
     if ($crs !== NULL && trim($crs) !== '') {
       return GeofileProjection::normalize($crs);
     }
-    return GeofileProjection::normalize(GeoJsonStreamReader::detectCrs($file->getFileUri()));
+    return GeofileProjection::normalize(GeoJsonStreamReader::detectCrs($this->readableUri($file)));
   }
 
   /**
@@ -856,7 +1283,7 @@ class GeofileImporter {
     if (!$file instanceof File) {
       throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
     }
-    $fromEpsg = GeofileProjection::normalize(GeoJsonStreamReader::detectCrs($file->getFileUri()));
+    $fromEpsg = GeofileProjection::normalize(GeoJsonStreamReader::detectCrs($this->readableUri($file)));
     $from = GeofileProjection::canonicalName($fromEpsg);
     $storage = $this->entityTypeManager->getStorage('geofile_trace');
     $total = (int) $storage->getQuery()
@@ -1032,7 +1459,7 @@ class GeofileImporter {
       'attrs' => json_encode($props, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'style' => json_encode($style, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'source_file' => $file->id(),
-      'source_format' => 'geojson',
+      'source_format' => GpkgToGeoJson::sourceFormat($file),
     ]);
     $trace->setRevisionLogMessage($this->t('Imported from @file.', ['@file' => $file->getFilename()]));
     $trace->save();

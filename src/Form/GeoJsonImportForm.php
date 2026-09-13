@@ -15,7 +15,10 @@ use Drupal\node\NodeInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
 /**
- * Imports a GeoJSON file into Geofile trace entities (streaming + Batch).
+ * Imports a GeoJSON / GeoPackage file into Geofile trace entities (streaming + Batch).
+ *
+ * .gpkg files are converted to GeoJSON on the fly (cached), then follow
+ * the exact same pipeline (attribute analysis, styles, labels, filters).
  *
  * Editable traces: one feature = one revisionable trace, optionally
  * attached to the selected map node (or library-only when no map is
@@ -31,6 +34,17 @@ use Symfony\Component\DependencyInjection\ContainerInterface;
  * optional import filter (attribute == retained values).
  */
 class GeoJsonImportForm extends FormBase {
+
+  /**
+   * Layered import mode (form-only value, stored as editable traces).
+   *
+   * Point features of one GPKG table (or of a GeoJSON file) become a
+   * single editable MultiPoint trace, so point clouds stay grouped
+   * instead of exploding into one entity per feature. Lines and polygons
+   * always stay one entity per feature (grouping them yields stacked,
+   * indistinguishable entities).
+   */
+  public const KIND_LAYERED = 'layered';
 
   /**
    * Cap de valeurs affichées par attribut (styles + filtre).
@@ -75,14 +89,14 @@ class GeoJsonImportForm extends FormBase {
     ];
     $form['file'] = [
       '#type' => 'managed_file',
-      '#title' => $this->t('GeoJSON file'),
-      '#description' => $this->t('FeatureCollection (.geojson only), up to 50 MB. Parsed in streaming mode.'),
+      '#title' => $this->t('GeoJSON or GeoPackage file'),
+      '#description' => $this->t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg, converted to GeoJSON on the fly), up to 50 MB. Parsed in streaming mode.'),
       '#upload_location' => 'public://geofile/',
       '#upload_validators' => [
-        'file_validate_extensions' => ['geojson'],
+        'file_validate_extensions' => ['geojson gpkg'],
         'file_validate_size' => [50 * 1024 * 1024],
       ],
-      '#accept' => '.geojson',
+      '#accept' => '.geojson,.gpkg',
       '#required' => TRUE,
     ];
     $form['kind'] = [
@@ -90,6 +104,7 @@ class GeoJsonImportForm extends FormBase {
       '#title' => $this->t('Import as'),
       '#options' => [
         GeofileTrace::KIND_TRACE => $this->t('Editable traces (one entity per feature)'),
+        static::KIND_LAYERED => $this->t('Editable layers (points grouped per GeoPackage table, lines/polygons kept as one trace per feature)'),
         GeofileTrace::KIND_BACKGROUND => $this->t('Background layer (readonly, all lines merged into a single trace)'),
       ],
       '#default_value' => GeofileTrace::KIND_TRACE,
@@ -200,8 +215,20 @@ class GeoJsonImportForm extends FormBase {
     $this->messenger()->addStatus($this->t('@n entités, @a attributs, CRS @crs.', [
       '@n' => $info['count'],
       '@a' => count($info['attrs'] ?? []),
-      '@crs' => $info['crs'],
+      '@crs' => $this->describeCrs($info),
     ]));
+  }
+
+  /**
+   * Libellé CRS pour l'analyse (multi-CRS : couches + reprojection).
+   */
+  protected function describeCrs(array $info): string {
+    $values = $info['crs_values'] ?? [];
+    if (!is_array($values) || $values === []) {
+      return (string) ($info['crs'] ?? 'EPSG:4326');
+    }
+    $all = array_unique(array_merge([(string) ($info['crs'] ?? 'EPSG:4326')], array_keys($values)));
+    return implode(' + ', $all) . ' ' . $this->t('(reprojection par entité)');
   }
 
   /**
@@ -275,7 +302,7 @@ class GeoJsonImportForm extends FormBase {
       '#type' => 'details',
       '#title' => $this->t('Synthèse des attributs (@n entités, CRS @crs)', [
         '@n' => $info['count'],
-        '@crs' => $info['crs'],
+        '@crs' => $this->describeCrs($info),
       ]),
       '#open' => TRUE,
       '#description' => $this->t('Regroupement des attributs portés par les entités, avec synthèse de leurs valeurs (comptes). Servez-vous en pour le style, le label et le filtre ci-dessous.'),
@@ -585,9 +612,9 @@ class GeoJsonImportForm extends FormBase {
       // CRS : refus net si non supporté (inspect() lève déjà), information
       // si reprojection vers le stockage WGS84.
       $crs = (string) ($info['crs'] ?? 'EPSG:4326');
-      if ($crs !== 'EPSG:4326') {
+      if ($crs !== 'EPSG:4326' || !empty($info['crs_values'])) {
         $this->messenger()->addWarning($this->t('CRS detected: @crs (@raw). Geometries will be reprojected to EPSG:4326 (WGS84) on import; the original CRS is stored per trace.', [
-          '@crs' => $crs,
+          '@crs' => $this->describeCrs($info),
           '@raw' => (string) ($info['crs_raw'] ?? $crs),
         ]));
       }
@@ -615,7 +642,7 @@ class GeoJsonImportForm extends FormBase {
       }
     }
     catch (\Exception $e) {
-      $form_state->setErrorByName('file', $this->t('Invalid GeoJSON: @msg', ['@msg' => $e->getMessage()]));
+      $form_state->setErrorByName('file', $this->t('Invalid file: @msg', ['@msg' => $e->getMessage()]));
     }
   }
 
@@ -652,6 +679,15 @@ class GeoJsonImportForm extends FormBase {
         [$fid, $nid, $kind, $crs, $options]
       );
     }
+    elseif ($kind === static::KIND_LAYERED) {
+      // Layered: point clouds grouped per layer (one editable MultiPoint
+      // trace), lines/polygons as single traces. Stored as editable
+      // traces whatever the geometry.
+      $batch->addOperation(
+        [\Drupal\geofile_field\Batch\GeofileImportBatch::class, 'processLayered'],
+        [$fid, $nid, GeofileTrace::KIND_TRACE, $crs, $options]
+      );
+    }
     else {
       $offset = 0;
       while ($offset < $total) {
@@ -672,6 +708,13 @@ class GeoJsonImportForm extends FormBase {
     if ($kind === GeofileTrace::KIND_BACKGROUND) {
       $this->messenger()->addStatus($this->t('@n lines queued for merged import (single background trace).@opts', [
         '@n' => $total,
+        '@opts' => $summary !== '' ? ' ' . $summary : '',
+      ]));
+    }
+    elseif ($kind === static::KIND_LAYERED) {
+      $this->messenger()->addStatus($this->t('@n features queued for layered import (points grouped per layer, lines/polygons as single traces).@attach@opts', [
+        '@n' => $total,
+        '@attach' => $nid === NULL ? ' ' . $this->t('Library import: traces will not be attached to any map.') : '',
         '@opts' => $summary !== '' ? ' ' . $summary : '',
       ]));
     }

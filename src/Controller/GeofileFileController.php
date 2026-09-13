@@ -206,7 +206,6 @@ class GeofileFileController extends ControllerBase {
       }
       $is_background = $trace->get('kind')->value === GeofileTrace::KIND_BACKGROUND;
       $attrs = $this->decodeJson($trace->get('attrs')->value);
-      $attr_keys = array_keys($attrs);
       $style = $this->decodeJson($trace->get('style')->value);
       $wkt_len = strlen((string) ($trace->get('geom_wkt')->value ?? ''));
 
@@ -233,9 +232,7 @@ class GeofileFileController extends ControllerBase {
         'kind' => $is_background ? $this->t('Fond (Canvas)') : $this->t('Trace (SVG)'),
         'geom' => ($trace->get('geom_type')->value ?? '?') . ' · ' . $this->formatBytes($wkt_len),
         'bbox' => $this->formatBbox($trace),
-        'attrs' => count($attr_keys) > 0
-          ? count($attr_keys) . ' : ' . implode(', ', array_slice($attr_keys, 0, 4)) . (count($attr_keys) > 4 ? '…' : '')
-          : $this->t('—'),
+        'attrs' => $this->partAttrsLabel($attrs),
         'style' => $this->summarizeStyle($style),
         'changed' => \Drupal::service('date.formatter')->format((int) $trace->getChangedTime(), 'short'),
         'operations' => [
@@ -325,6 +322,78 @@ class GeofileFileController extends ControllerBase {
       }
     }
     return [];
+  }
+
+  /**
+   * Synthèse des attributs d'origine d'une trace groupée (_part_attrs).
+   *
+   * @return array{count: int, stats: array<string, array{total: int, nulls: int, distinct: array<string, int>, truncated: bool}>}|null
+   */
+  protected function partAttrStats(array $attrs): ?array {
+    $parts = $attrs['_part_attrs'] ?? NULL;
+    if (!is_array($parts) || $parts === []) {
+      return NULL;
+    }
+    $stats = [];
+    $count = 0;
+    foreach ($parts as $part) {
+      if (!is_array($part)) {
+        continue;
+      }
+      $count++;
+      foreach ($part as $key => $val) {
+        $key = (string) $key;
+        if ($key === '') {
+          continue;
+        }
+        if (!isset($stats[$key])) {
+          $stats[$key] = ['total' => 0, 'nulls' => 0, 'distinct' => [], 'truncated' => FALSE];
+        }
+        $stat = &$stats[$key];
+        if ($val === NULL) {
+          $stat['nulls']++;
+          unset($stat);
+          continue;
+        }
+        $stat['total']++;
+        $vkey = is_scalar($val) ? (string) $val : '(non-scalaire)';
+        if (strlen($vkey) > 120) {
+          $vkey = substr($vkey, 0, 120) . '…';
+        }
+        if (isset($stat['distinct'][$vkey])) {
+          $stat['distinct'][$vkey]++;
+        }
+        elseif (count($stat['distinct']) < 100) {
+          $stat['distinct'][$vkey] = 1;
+        }
+        else {
+          $stat['truncated'] = TRUE;
+        }
+        unset($stat);
+      }
+    }
+    if ($stats === [] || $count === 0) {
+      return NULL;
+    }
+    ksort($stats);
+    return ['count' => $count, 'stats' => $stats];
+  }
+
+  /**
+   * Libellé compact de la colonne Attributs (traces groupées ou simples).
+   *
+   * @return string|\Stringable
+   */
+  protected function partAttrsLabel(array $attrs): string|\Stringable {
+    $synthesis = $this->partAttrStats($attrs);
+    if ($synthesis !== NULL) {
+      $keys = array_keys($synthesis['stats']);
+      return $synthesis['count'] . ' parties : ' . implode(', ', array_slice($keys, 0, 4)) . (count($keys) > 4 ? '…' : '');
+    }
+    $keys = array_keys($attrs);
+    return count($keys) > 0
+      ? count($keys) . ' : ' . implode(', ', array_slice($keys, 0, 4)) . (count($keys) > 4 ? '…' : '')
+      : $this->t('—');
   }
 
   /**
