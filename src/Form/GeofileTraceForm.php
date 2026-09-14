@@ -83,6 +83,27 @@ class GeofileTraceForm extends ContentEntityForm {
       '#default_value' => $current_dash,
     ];
 
+    // Rappel des attributs (lecture seule) : aide l'éditeur à appliquer
+    // manuellement le bon style conditionnel ("Si attr=val alors rouge/3").
+    // Les règles automatiques (même grammaire OU/ET que le filtre d'import)
+    // s'évaluent via GeofileImporter::matchesFilterGroups() +
+    // renderLabelTemplate() dès qu'elles seront stockées au niveau du node.
+    $attr_rows = $this->attributeRows($entity);
+    if ($attr_rows !== []) {
+      $form['attrs_preview'] = [
+        '#type' => 'details',
+        '#title' => $this->t('Attributs de la trace (@n)', ['@n' => count($attr_rows)]),
+        '#open' => FALSE,
+        '#weight' => 6,
+      ];
+      $form['attrs_preview']['table'] = [
+        '#type' => 'table',
+        '#header' => [$this->t('Attribut'), $this->t('Valeur')],
+        '#rows' => array_slice($attr_rows, 0, 30),
+        '#empty' => $this->t('Aucun attribut.'),
+      ];
+    }
+
     return $form;
   }
 
@@ -162,7 +183,57 @@ class GeofileTraceForm extends ContentEntityForm {
   }
 
   /**
-   * Options de type de trait (motifs dashArray Leaflet).
+  * Lignes d'attributs (lecture seule) pour l'aide à la saisie du style.
+  *
+  * @return array
+  *   Lignes [attribut, valeur] (plats + résumé _part_attrs groupés).
+  */
+  protected function attributeRows(GeofileTrace $entity): array {
+    try {
+      $raw = $entity->get('attrs')->value;
+    }
+    catch (\Exception) {
+      return [];
+    }
+    if (!is_string($raw) || $raw === '') {
+      return [];
+    }
+    $attrs = json_decode($raw, TRUE);
+    if (!is_array($attrs)) {
+      return [];
+    }
+    $rows = [];
+    foreach ($attrs as $key => $value) {
+      $key = (string) $key;
+      if (str_starts_with($key, '_') || $value === NULL || $value === '') {
+        continue;
+      }
+      $rows[] = [$key, is_scalar($value) ? (string) $value : json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
+    }
+    if ($rows === [] && isset($attrs['_part_attrs']) && is_array($attrs['_part_attrs'])) {
+      $union = [];
+      foreach ($attrs['_part_attrs'] as $part) {
+        if (!is_array($part)) {
+          continue;
+        }
+        foreach ($part as $key => $value) {
+          $key = (string) $key;
+          if ($key === '' || str_starts_with($key, '_') || $value === NULL || $value === '') {
+            continue;
+          }
+          $union[$key] = is_scalar($value) ? (string) $value : $union[$key] ?? '[…]';
+        }
+      }
+      ksort($union);
+      foreach ($union as $key => $example) {
+        $rows[] = [$key . ' ' . $this->t('(ex. par partie)'), (string) $example];
+      }
+    }
+    return $rows;
+  }
+
+  /**
+  * Options de type de trait (motifs dashArray Leaflet).
    *
    * @return array
    *   Valeur dashArray ('' = plein) => libellé.

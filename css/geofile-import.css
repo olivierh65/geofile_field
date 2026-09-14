@@ -1,0 +1,201 @@
+/* Import GeoJSON / GPKG — conditions de filtre et de règles sur une ligne
+ * (back-office, usage ponctuel). Portée : .geofile-filter-groups couvre le
+ * filtre d'import ET les règles conditionnelles (même builder PHP).
+ * Pas de JS/jQuery : du CSS suffit, les listes de valeurs restent des
+ * checkboxes natives dans une zone à défilement. */
+.geofile-filter-groups .geofile-filter-group {
+  margin: 0 0 0.4em;
+  padding: 0.25em 0.5em 0.35em;
+}
+.geofile-filter-groups .geofile-filter-group > summary {
+  font-size: 0.85em;
+  padding: 0.1em 0;
+}
+/* Une condition = une ligne : Attribut | Opérateur | Valeur (+ ✕). */
+.geofile-filter-groups .geofile-filter-condition {
+  margin: 0 0 0.25em;
+  padding: 0.2em 0.3em;
+  border: 1px solid #d8d8d8;
+  border-radius: 3px;
+  background: #fafafa;
+}
+.geofile-filter-groups .geofile-filter-row {
+  display: flex;
+  gap: 0.4em;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+}
+.geofile-filter-groups .geofile-filter-row .form-item {
+  margin: 0;
+}
+.geofile-filter-groups .geofile-filter-row .geofile-filter-attr {
+  flex: 0 1 9em;
+  min-width: 7em;
+}
+.geofile-filter-groups .geofile-filter-row .geofile-filter-op {
+  flex: 0 1 7em;
+  min-width: 6em;
+}
+.geofile-filter-groups .geofile-filter-row .geofile-filter-values {
+  flex: 1 1 16em;
+  min-width: 12em;
+}
+.geofile-filter-groups .geofile-filter-row .geofile-filter-attr select,
+.geofile-filter-groups .geofile-filter-row .geofile-filter-op select {
+  width: 100%;
+}
+.geofile-filter-groups .geofile-filter-row select,
+.geofile-filter-groups .geofile-filter-row input[type="text"] {
+  font-size: 0.82em;
+  padding: 0.1em 0.25em;
+  min-height: 1.8em;
+  max-width: 100%;
+}
+/* Listes de valeurs (est parmi / n'est pas parmi) : boîte à défilement,
+ * UNE case par ligne en flux normal (pas de colonnes CSS : elles
+ * cassaient le positionnement des checkboxes Claro — 1ère hors fieldset,
+ * chevauchement avec le label). */
+.geofile-filter-groups .geofile-filter-row .form-checkboxes {
+  max-height: 6.2em;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid #e0e0e0;
+  border-radius: 2px;
+  background: #fff;
+  padding: 0.15em 0.6em 0.15em 0.4em;
+}
+.geofile-filter-groups .geofile-filter-row .form-checkboxes .form-type-checkbox {
+  display: block;
+  margin: 0;
+  padding: 0.05em 0;
+  font-size: 0.78em;
+  line-height: 1.3;
+}
+.geofile-filter-groups .geofile-filter-row .form-checkboxes .form-type-checkbox label {
+  font-size: 1em;
+  overflow-wrap: anywhere;
+}
+.geofile-filter-groups .geofile-filter-row .form-checkboxes .form-type-checkbox input {
+  width: 0.85em;
+  height: 0.85em;
+  margin-right: 0.25em;
+  vertical-align: baseline;
+}
+/* Claro sort les cases du flux (float + marge négative + translate) :
+ * dans notre boîte étroite elles finissent hors champ. On les remet en
+ * flux normal, alignées avec leur label. */
+.geofile-filter-groups .geofile-filter-row .form-checkboxes .form-type--boolean .form-boolean {
+  float: none;
+  position: static;
+  inset-block-start: auto;
+  margin-inline-start: 0;
+  transform: none;
+}
+/* Mentions ("Aucune valeur requise", limite d'affichage…) : discrètes. */
+.geofile-filter-groups .geofile-filter-values p {
+  margin: 0.1em 0 0;
+  font-size: 0.78em;
+  color: #666;
+}
+/* Boutons compacts. */
+.geofile-filter-groups .geofile-compact-btn,
+#geofile-attr-config .geofile-compact-btn {
+  font-size: 0.78em;
+  padding: 0.1em 0.55em;
+  min-height: 0;
+  margin: 0.15em 0.35em 0.15em 0;
+}
+.geofile-filter-groups .geofile-filter-remove {
+  flex: 0 0 auto;
+  font-size: 0.78em;
+  padding: 0.1em 0.4em;
+  min-height: 1.8em;
+  margin: 0;
+}
+.geofile-filter-groups .geofile-filter-actions {
+  display: flex;
+  gap: 0.35em;
+  margin-top: 0.2em;
+}
+.geofile-filter-groups .geofile-filter-actions .form-item,
+.geofile-filter-groups .geofile-filter-actions .form-actions {
+  margin: 0;
+}
+/* Fieldset "SI" des règles : resserré comme le reste. */
+#geofile-attr-config fieldset .geofile-filter-groups {
+  margin-top: 0.2em;
+}
+/* Bloc "ALORS" (couleur, largeur, type de trait, libellé) et style par
+ * défaut : une seule ligne, même logique que les conditions. */
+#geofile-attr-config fieldset.geofile-rule-then > .fieldset__wrapper,
+#geofile-attr-config fieldset.geofile-rule-then > div {
+  display: flex;
+  gap: 0.5em;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+}
+#geofile-attr-config fieldset.geofile-rule-then .form-item {
+  margin: 0;
+}
+#geofile-attr-config fieldset.geofile-rule-then .form-item label {
+  font-size: 0.78em;
+  margin-bottom: 0.1em;
+  white-space: nowrap;
+}
+#geofile-attr-config fieldset.geofile-rule-then .form-item .description {
+  font-size: 0.75em;
+  margin-top: 0.1em;
+}
+#geofile-attr-config fieldset.geofile-rule-then input[type="color"] {
+  width: 2.2em;
+  height: 1.8em;
+  padding: 0.1em;
+}
+#geofile-attr-config fieldset.geofile-rule-then input[type="number"] {
+  width: 4.5em;
+  font-size: 0.85em;
+  padding: 0.1em 0.25em;
+  min-height: 1.8em;
+}
+#geofile-attr-config fieldset.geofile-rule-then select {
+  font-size: 0.82em;
+  padding: 0.1em 0.25em;
+  min-height: 1.8em;
+  max-width: 11em;
+}
+#geofile-attr-config fieldset.geofile-rule-then input[type="text"] {
+  font-size: 0.85em;
+  padding: 0.1em 0.3em;
+  min-height: 1.8em;
+  width: 100%;
+}
+#geofile-attr-config fieldset.geofile-rule-then .form-type-textfield {
+  flex: 1 1 auto;
+  min-width: 10em;
+}
+/* Ligne select + bouton "Appliquer le jeu". */
+#geofile-attr-config .geofile-preset-row {
+  display: flex;
+  gap: 0.5em;
+  align-items: flex-end;
+  margin-bottom: 0.3em;
+}
+#geofile-attr-config .geofile-preset-row .form-item {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+#geofile-attr-config .geofile-preset-row select {
+  width: 100%;
+  font-size: 0.85em;
+  min-height: 1.9em;
+}
+/* Petit écran : la zone valeur passe sous Attribut/Opérateur. */
+@media (max-width: 900px) {
+  .geofile-filter-groups .geofile-filter-row {
+    flex-wrap: wrap;
+  }
+  .geofile-filter-groups .geofile-filter-row .geofile-filter-values {
+    flex-basis: 100%;
+  }
+}

@@ -6,6 +6,22 @@ geofile_field.import:
   requirements:
     _permission: 'add geofile traces'
 
+geofile_field.presets:
+  path: '/admin/content/geofile-presets'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\PresetController::listing'
+    _title: 'Geofile rules presets'
+  requirements:
+    _permission: 'add geofile traces'
+
+geofile_field.preset_delete:
+  path: '/admin/content/geofile-presets/{preset}/delete'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\PresetDeleteForm'
+    _title: 'Delete rules preset'
+  requirements:
+    _permission: 'add geofile traces'
+
 geofile_field.files_admin:
   path: '/admin/content/geofile-files'
   defaults:

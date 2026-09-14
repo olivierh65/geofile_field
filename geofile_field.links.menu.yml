@@ -16,3 +16,9 @@ geofile_field.traces_admin:
   parent: system.admin_content
   route_name: geofile_field.traces_admin
   weight: 52
+geofile_field.presets:
+  title: 'Geofile rules presets'
+  description: 'Lister et contrôler les jeux de règles d’import enregistrés (filtre, styles, labels).'
+  parent: system.admin_content
+  route_name: geofile_field.presets
+  weight: 53

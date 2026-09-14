@@ -166,6 +166,11 @@ class GeofileImporter {
   /**
    * Normalise des options d'import (style / label / filtre par attributs).
    *
+   * Filtre : groupes OU de conditions ET (voir FILTER_OPS). Ex.
+   * [[type parmi p,o + boucle = M] OU [date_manif = 2026]]. L'ancien
+   * format simple (filter_attr + filter_values) est converti en un groupe
+   * unique "attr parmi valeurs" (compat ascendante).
+   *
    * @param array $options
    *   Options brutes (formulaire ou appel direct).
    *
@@ -173,7 +178,8 @@ class GeofileImporter {
    *   Options normalisées : style_attr (string), styles (array
    *   valeur-string => ['color','weight','dashArray','label']),
    *   default_style (array), label_attrs (string[]), label_sep (string),
-   *   filter_attr (string), filter_values (string[]).
+   *   filter_attr (string, legacy), filter_values (string[], legacy),
+   *   filter_groups (array de ['conditions' => [...]]).
    */
   public static function normalizeImportOptions(array $options): array {
     $styles = [];
@@ -204,14 +210,26 @@ class GeofileImporter {
     foreach ((array) ($options['filter_values'] ?? []) as $val) {
       $filter_values[] = (string) $val;
     }
+    $filter_values = array_values(array_unique($filter_values));
     return [
       'style_attr' => trim((string) ($options['style_attr'] ?? '')),
       'styles' => $styles,
       'default_style' => $default,
       'label_attrs' => array_values(array_unique($label_attrs)),
       'label_sep' => (string) ($options['label_sep'] ?? ' '),
+      // Gabarit global de label (ex. "{TEX} - {TEX1}") : prioritaire sur
+      // la concaténation label_attrs, après les règles conditionnelles et
+      // les libellés par valeur (voir buildLabel()).
+      'label_template' => mb_substr(trim((string) ($options['label_template'] ?? '')), 0, 500),
+      // Règles conditionnelles (style + label pilotés par les attributs,
+      // même grammaire OU-groupes / ET-conditions que le filtre) :
+      // chaque règle = ['filter_groups' => [...], 'style' => [...],
+      // 'label' => gabarit optionnel]. Première règle qui matche gagne.
+      'style_rules' => self::normalizeStyleRules($options['style_rules'] ?? []),
+      'label_rules' => self::normalizeLabelRules($options['label_rules'] ?? []),
       'filter_attr' => trim((string) ($options['filter_attr'] ?? '')),
-      'filter_values' => array_values(array_unique($filter_values)),
+      'filter_values' => $filter_values,
+      'filter_groups' => self::normalizeFilterGroups($options),
     ];
   }
 
@@ -233,29 +251,75 @@ class GeofileImporter {
       $entry['weight'] = max(1, min(20, (int) $style['weight']));
     }
     // Type de trait : motif dashArray Leaflet ('' = plein, pas de clé).
-    if (isset($style['dash']) && is_string($style['dash']) && preg_match('/^\d+(,\d+)+$/', $style['dash'])) {
-      $entry['dashArray'] = $style['dash'];
+    // Accepte 'dash' (formulaire) et 'dashArray' (options normalisées /
+    // presets) pour des allers-retours sans perte.
+    $dash = '';
+    if (isset($style['dash']) && is_string($style['dash'])) {
+      $dash = $style['dash'];
+    }
+    elseif (isset($style['dashArray']) && is_string($style['dashArray'])) {
+      $dash = $style['dashArray'];
+    }
+    if ($dash !== '' && preg_match('/^\d+(,\d+)+$/', $dash)) {
+      $entry['dashArray'] = $dash;
     }
     return $entry;
   }
 
   /**
-   * Construit le label d'une entité depuis les attributs configurés.
-   *
-   * Priorité : libellé saisi pour la valeur de l'attribut de style, puis
-   * concaténation des attributs de label (vides ignorés), puis extraction
-   * historique.
-   */
+  * Construit le label d'une entité depuis les attributs configurés.
+  *
+  * Priorité : règle de label conditionnelle (1er filtre qui matche, gabarit
+  * "{attr}" rendu), puis libellé saisi pour la valeur de l'attribut de
+  * style, puis gabarit global label_template, puis concaténation des
+  * attributs de label (vides ignorés), puis extraction historique.
+  */
   protected function buildLabel(array $props, array $options): string {
-    if ($options['style_attr'] !== '' && array_key_exists($options['style_attr'], $props) && $props[$options['style_attr']] !== NULL) {
+    foreach ((array) ($options['label_rules'] ?? []) as $rule) {
+      if (!is_array($rule)) {
+        continue;
+      }
+      $groups = $rule['filter_groups'] ?? [];
+      if ($groups !== [] && !self::matchesFilterGroups($props, $groups)) {
+        continue;
+      }
+      // Règle sans filtre = inconditionnelle (mais on garde l'ordre).
+      $template = isset($rule['label']) && is_string($rule['label']) ? trim($rule['label']) : '';
+      if ($template === '' || $groups === []) {
+        if ($template === '') {
+          continue;
+        }
+      }
+      $rendered = self::renderLabelTemplate($template, $props, $options['label_attrs'] ?? []);
+      if (trim($rendered) !== '') {
+        return mb_substr(trim($rendered), 0, 255);
+      }
+    }
+    if (($options['style_attr'] ?? '') !== '' && array_key_exists($options['style_attr'], $props) && $props[$options['style_attr']] !== NULL) {
       $key = (string) $props[$options['style_attr']];
       $forced = $options['styles'][$key]['label'] ?? NULL;
       if (is_string($forced) && trim($forced) !== '') {
         return mb_substr(trim($forced), 0, 255);
       }
     }
+    // Règle de style conditionnelle porteuse d'un label : prioritaire sur
+    // le gabarit global (même entité, même match).
+    $rule_style = $this->matchingStyleRule($props, $options);
+    if ($rule_style !== NULL && isset($rule_style['label']) && is_string($rule_style['label']) && trim($rule_style['label']) !== '') {
+      $rendered = self::renderLabelTemplate(trim($rule_style['label']), $props, $options['label_attrs'] ?? []);
+      if (trim($rendered) !== '') {
+        return mb_substr(trim($rendered), 0, 255);
+      }
+    }
+    $template = trim((string) ($options['label_template'] ?? ''));
+    if ($template !== '') {
+      $rendered = self::renderLabelTemplate($template, $props, $options['label_attrs'] ?? []);
+      if (trim($rendered) !== '') {
+        return mb_substr(trim($rendered), 0, 255);
+      }
+    }
     $parts = [];
-    foreach ($options['label_attrs'] as $attr) {
+    foreach ((array) ($options['label_attrs'] ?? []) as $attr) {
       if (!array_key_exists($attr, $props)) {
         continue;
       }
@@ -269,38 +333,475 @@ class GeofileImporter {
       }
     }
     if ($parts !== []) {
-      return mb_substr(implode($options['label_sep'], $parts), 0, 255);
+      return mb_substr(implode((string) ($options['label_sep'] ?? ' '), $parts), 0, 255);
     }
     return $this->extractLabel($props);
   }
 
   /**
-   * Teste le filtre d'import (attribut == valeurs retenues).
+   * Teste le filtre d'import (groupes OU de conditions ET).
+   *
+   * Délègue à matchesFilter() : importé quand au moins un groupe est
+   * entièrement vérifié, ignoré sinon (compté "skipped").
    *
    * @return bool
    *   FALSE quand l'entité doit être ignorée (comptée "skipped").
    */
   protected function passesFilter(array $props, array $options): bool {
-    if ($options['filter_attr'] === '' || $options['filter_values'] === []) {
-      return TRUE;
-    }
-    if (!array_key_exists($options['filter_attr'], $props) || $props[$options['filter_attr']] === NULL) {
-      return FALSE;
-    }
-    return in_array((string) $props[$options['filter_attr']], $options['filter_values'], TRUE);
+    return $this->matchesFilter($props, $options);
   }
 
   /**
-   * Résout le style d'une entité (valeur d'attribut puis défaut).
+  * Opérateurs de condition du filtre complexe.
+  */
+  public const FILTER_OPS = [
+    'in',
+    'not_in',
+    'contains',
+    'not_contains',
+    'gt',
+    'gte',
+    'lt',
+    'lte',
+    'empty',
+    'not_empty',
+  ];
+
+  /**
+  * Marqueur de valeur "(vide)" dans les conditions in / not_in.
+  *
+  * Le formulaire d'import propose une case "(vide)" unique qui couvre la
+  * chaîne vide ET l'absence de valeur (NULL / clé absente : cas des
+  * entités sans date_manif, par ex.). Un '' simple ne suffirait pas :
+  * matchesCondition() ne matche jamais NULL avec in(['']) puisque la
+  * propriété est considérée absente. Ce marqueur traverse tel quel
+  * normalizeFilterGroups() (chaîne comme les autres valeurs).
+  */
+  public const FILTER_EMPTY = '__empty__';
+
+  /**
+   * Libellés FR des opérateurs (formulaire d'import).
+   *
+   * @return array<string, string>
+   *   Op => libellé.
    */
+  public static function filterOpLabels(): array {
+    return [
+      'in' => 'est parmi',
+      'not_in' => 'n’est pas parmi',
+      'contains' => 'contient',
+      'not_contains' => 'ne contient pas',
+      'gt' => '> (nombre)',
+      'gte' => '≥ (nombre)',
+      'lt' => '< (nombre)',
+      'lte' => '≤ (nombre)',
+      'empty' => 'est vide',
+      'not_empty' => 'n’est pas vide',
+    ];
+  }
+
+  /**
+   * Normalise les groupes de filtre (OU de ET).
+   *
+   * Accepte filter_groups brut (liste de groupes, chaque groupe étant une
+   * liste de conditions ou ['conditions' => [...]]) ou, à défaut,
+   * l'ancien format simple filter_attr + filter_values (converti en un
+   * groupe unique "attr parmi valeurs").
+   *
+   * @return array
+   *   Liste de ['conditions' => [['attr', 'op', 'values'], ...]].
+   */
+  public static function normalizeFilterGroups(array $options): array {
+    $out = [];
+    $raw = $options['filter_groups'] ?? NULL;
+    if (is_array($raw) && $raw !== []) {
+      foreach ($raw as $group) {
+        $conds = is_array($group) ? ($group['conditions'] ?? $group) : [];
+        $kept = [];
+        foreach ((array) $conds as $cond) {
+          if (!is_array($cond)) {
+            continue;
+          }
+          $attr = trim((string) ($cond['attr'] ?? ''));
+          $op = (string) ($cond['op'] ?? 'in');
+          if ($attr === '' || !in_array($op, self::FILTER_OPS, TRUE)) {
+            continue;
+          }
+          $values = [];
+          foreach ((array) ($cond['values'] ?? []) as $value) {
+            $values[] = (string) $value;
+          }
+          $kept[] = ['attr' => $attr, 'op' => $op, 'values' => array_values(array_unique($values))];
+        }
+        if ($kept !== []) {
+          $out[] = ['conditions' => $kept];
+        }
+      }
+      return $out;
+    }
+    $attr = trim((string) ($options['filter_attr'] ?? ''));
+    $values = [];
+    foreach ((array) ($options['filter_values'] ?? []) as $value) {
+      $values[] = (string) $value;
+    }
+    $values = array_values(array_unique($values));
+    if ($attr !== '' && $values !== []) {
+      return [['conditions' => [['attr' => $attr, 'op' => 'in', 'values' => $values]]]];
+    }
+    return [];
+  }
+
+  /**
+  * Évalue le filtre complexe sur les propriétés d'une entité.
+  *
+  * @return bool
+  *   TRUE quand au moins un groupe est entièrement vérifié (ou quand
+  *   aucun groupe valide n'est configuré : tout importer, comme avant).
+  */
+  protected function matchesFilter(array $props, array $options): bool {
+    $groups = $options['filter_groups'] ?? [];
+    if (self::normalizeFilterGroups(['filter_groups' => $groups]) === []) {
+      return TRUE;
+    }
+    return self::matchesFilterGroups($props, $groups);
+  }
+
+  /**
+  * Évalue des groupes OU-de-ET sur des propriétés (moteur partagé).
+  *
+  * Même grammaire que le filtre d'import : dans un groupe toutes les
+  * conditions doivent matcher (ET), un seul groupe suffit (OU). Réutilisé
+  * par le filtre, les règles de style et les règles de label — y compris
+  * côté édition (node / trace) sans passer par l'import.
+  *
+  * @param array $props
+  *   Propriétés GeoJSON de l'entité (clé => scalaire/null).
+  * @param array $groups
+  *   Liste de ['conditions' => [['attr', 'op', 'values'], ...]].
+  *
+  * @return bool
+  *   TRUE quand au moins un groupe valide est entièrement vérifié.
+  */
+  public static function matchesFilterGroups(array $props, array $groups): bool {
+    $valid = [];
+    foreach ((array) $groups as $group) {
+      $conds = is_array($group) ? ($group['conditions'] ?? $group) : [];
+      $kept = [];
+      foreach ((array) $conds as $cond) {
+        if (!is_array($cond)) {
+          continue;
+        }
+        $attr = trim((string) ($cond['attr'] ?? ''));
+        $op = (string) ($cond['op'] ?? 'in');
+        if ($attr === '' || !in_array($op, self::FILTER_OPS, TRUE)) {
+          continue;
+        }
+        $kept[] = ['attr' => $attr, 'op' => $op, 'values' => array_map('strval', (array) ($cond['values'] ?? []))];
+      }
+      if ($kept !== []) {
+        $valid[] = $kept;
+      }
+    }
+    if ($valid === []) {
+      return FALSE;
+    }
+    foreach ($valid as $conds) {
+      $match = TRUE;
+      foreach ($conds as $cond) {
+        if (!self::matchesConditionStatic($props, $cond)) {
+          $match = FALSE;
+          break;
+        }
+      }
+      if ($match) {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
+
+  /**
+  * Normalise des règles de style conditionnel.
+  *
+  * Chaque règle : Si (groupes OU-de-ET sur les attributs) alors style
+  * (color/weight/dash) + label optionnel (gabarit "{attr}"). Ex.
+  * Si (attr1=val1 ET attr2=val2) OU (attr3=val3) alors rouge/3.
+  *
+  * @param array $rules
+  *   Règles brutes (formulaire ou appel direct).
+  *
+  * @return array
+  *   Règles normalisées (ordonnées, 1ère qui matche gagne).
+  */
+  public static function normalizeStyleRules(array $rules): array {
+    $out = [];
+    foreach ((array) $rules as $rule) {
+      if (!is_array($rule)) {
+        continue;
+      }
+      $groups = self::normalizeFilterGroups(['filter_groups' => $rule['filter_groups'] ?? $rule['groups'] ?? []]);
+      if ($groups === []) {
+        continue;
+      }
+      $style = self::normalizeStyleEntry(is_array($rule['style'] ?? NULL) ? $rule['style'] : $rule);
+      $label = isset($rule['label']) && is_string($rule['label']) ? mb_substr(trim($rule['label']), 0, 500) : '';
+      if ($style === [] && $label === '') {
+        continue;
+      }
+      $entry = ['filter_groups' => $groups];
+      if ($style !== []) {
+        $entry['style'] = $style;
+      }
+      if ($label !== '') {
+        $entry['label'] = $label;
+      }
+      if (isset($rule['name']) && is_string($rule['name']) && trim($rule['name']) !== '') {
+        $entry['name'] = mb_substr(trim($rule['name']), 0, 120);
+      }
+      $out[] = $entry;
+    }
+    return $out;
+  }
+
+  /**
+  * Normalise des règles de label conditionnel.
+  *
+  * Chaque règle : Si (groupes OU-de-ET) alors gabarit de label
+  * ("{TEX} - {TEX1}" ou chaîne fixe). 1ère qui matche gagne.
+  *
+  * @return array
+  *   Liste de ['filter_groups' => [...], 'label' => gabarit, 'name' => ?].
+  */
+  public static function normalizeLabelRules(array $rules): array {
+    $out = [];
+    foreach ((array) $rules as $rule) {
+      if (!is_array($rule)) {
+        continue;
+      }
+      $groups = self::normalizeFilterGroups(['filter_groups' => $rule['filter_groups'] ?? $rule['groups'] ?? []]);
+      $label = isset($rule['label']) && is_string($rule['label']) ? mb_substr(trim($rule['label']), 0, 500) : '';
+      if ($label === '') {
+        continue;
+      }
+      $entry = ['label' => $label];
+      // Règle sans filtre = repli inconditionnel (placée en fin).
+      $entry['filter_groups'] = $groups;
+      if (isset($rule['name']) && is_string($rule['name']) && trim($rule['name']) !== '') {
+        $entry['name'] = mb_substr(trim($rule['name']), 0, 120);
+      }
+      $out[] = $entry;
+    }
+    return $out;
+  }
+
+  /**
+  * Rend un gabarit de label ("{attr}", "{1}", texte fixe).
+  *
+  * - "{nom_attr}" : valeur de l'attribut (vide si absent) — forme
+  *   recommandée, pas d'ordre à maintenir ;
+  * - "{1}", "{2}" : N-ième attribut de label_attrs (ordre de la config,
+  *   ex. "{1} - {4}") — compat avec la proposition back-office ;
+  * - "\{…\}" : échappement (affiche "{…}" tel quel).
+  * Les espaces/tirets du gabarit sont conservés ; un gabarit qui ne rend
+  * que du vide (attributs absents) renvoie '' (l'appelant applique le
+  * repli suivant).
+  */
+  public static function renderLabelTemplate(string $template, array $props, array $label_attrs = []): string {
+    if ($template === '') {
+      return '';
+    }
+    $ordered = array_values($label_attrs);
+    $rendered = preg_replace_callback('/\\\\?\{([^{}]+)\}/', function ($m) use ($props, $ordered) {
+      if (str_starts_with($m[0], '\\')) {
+        return $m[1] === '' ? '{}' : '{' . $m[1] . '}';
+      }
+      $token = trim($m[1]);
+      if ($token === '') {
+        return '';
+      }
+      if (ctype_digit($token)) {
+        $idx = (int) $token - 1;
+        $attr = $ordered[$idx] ?? NULL;
+        if (!is_string($attr) || $attr === '') {
+          return '';
+        }
+        $token = $attr;
+      }
+      if (!array_key_exists($token, $props) || $props[$token] === NULL) {
+        return '';
+      }
+      $val = $props[$token];
+      if (is_array($val) || is_object($val)) {
+        return '';
+      }
+      return trim((string) $val);
+    }, $template);
+    $rendered = (string) $rendered;
+    // Nettoie les séparateurs orphelins (" -  - " quand un token est vide).
+    $rendered = preg_replace('/\s+/', ' ', $rendered);
+    $rendered = preg_replace('/^\s*[-–—\/|,;:]+\s*|\s*[-–—\/|,;:]+\s*$/', '', $rendered ?? '');
+    return trim((string) $rendered);
+  }
+
+  /**
+  * Évalue des règles conditionnelles sur des propriétés (API côté node).
+  *
+  * Réutilise exactement la grammaire du filtre d'import : 1ère règle de
+  * style qui matche => style, 1ère règle de label qui matche => gabarit
+  * rendu. Pensé pour la ré-application côté édition (node map / trace) :
+  * les règles seront stockées au niveau du node (champ à créer), puis
+  * appliquées ici + côté JS carte avec la même sémantique "1er match gagne".
+  *
+  * @param array $props
+  *   Propriétés de l'entité (clé => scalaire/null).
+  * @param array $style_rules
+  *   Règles brutes ou normalisées (normalizeStyleRules() acceptées).
+  * @param array $label_rules
+  *   Règles brutes ou normalisées (normalizeLabelRules() acceptées).
+  * @param array $label_attrs
+  *   Ordre des attributs pour les tokens numériques "{1} - {4}".
+  *
+  * @return array{style: array|null, label: string|null}
+  *   Style gagnant (ou NULL) + label rendu (ou NULL si aucun match).
+  */
+  public static function evaluateRules(array $props, array $style_rules = [], array $label_rules = [], array $label_attrs = []): array {
+    $style = NULL;
+    foreach (self::normalizeStyleRules($style_rules) as $rule) {
+      if (self::matchesFilterGroups($props, $rule['filter_groups'])) {
+        $style = $rule['style'] ?? NULL;
+        break;
+      }
+    }
+    $label = NULL;
+    foreach (self::normalizeLabelRules($label_rules) as $rule) {
+      $groups = $rule['filter_groups'] ?? [];
+      if ($groups === [] || self::matchesFilterGroups($props, $groups)) {
+        $rendered = self::renderLabelTemplate($rule['label'], $props, $label_attrs);
+        if (trim($rendered) !== '') {
+          $label = mb_substr(trim($rendered), 0, 255);
+          break;
+        }
+      }
+    }
+    return ['style' => $style, 'label' => $label];
+  }
+
+  /**
+  * Première règle de style dont le filtre matche (ou NULL).
+  *
+  * @return array|null
+  *   La règle gagnante (['style' => [...], 'label' => ?]) ou NULL.
+  */
+  protected function matchingStyleRule(array $props, array $options): ?array {
+    foreach ((array) ($options['style_rules'] ?? []) as $rule) {
+      if (!is_array($rule) || empty($rule['filter_groups'])) {
+        continue;
+      }
+      if (self::matchesFilterGroups($props, $rule['filter_groups'])) {
+        return $rule;
+      }
+    }
+    return NULL;
+  }
+
+  /**
+  * Évalue une condition (attr, opérateur, valeurs) sur des propriétés.
+  */
+  protected function matchesCondition(array $props, array $cond): bool {
+    return self::matchesConditionStatic($props, $cond);
+  }
+
+  /**
+  * Version statique (réutilisable hors import : édition node/trace).
+  */
+  public static function matchesConditionStatic(array $props, array $cond): bool {
+    $attr = $cond['attr'];
+    $op = $cond['op'];
+    $values = $cond['values'];
+    $exists = array_key_exists($attr, $props) && $props[$attr] !== NULL;
+    $value = $exists ? $props[$attr] : NULL;
+    switch ($op) {
+      case 'empty':
+        return !$exists || $value === '';
+
+      case 'not_empty':
+        return $exists && $value !== '';
+
+      case 'in':
+        if (!$exists) {
+          // Case "(vide)" cochée : couvre aussi NULL / clé absente.
+          return in_array(self::FILTER_EMPTY, $values, TRUE);
+        }
+        if (in_array((string) $value, $values, TRUE)) {
+          return TRUE;
+        }
+        return $value === '' && in_array(self::FILTER_EMPTY, $values, TRUE);
+
+      case 'not_in':
+        if (!$exists) {
+          return !in_array(self::FILTER_EMPTY, $values, TRUE);
+        }
+        if ($value === '' && in_array(self::FILTER_EMPTY, $values, TRUE)) {
+          return FALSE;
+        }
+        return !in_array((string) $value, $values, TRUE);
+
+      case 'contains':
+      case 'not_contains': {
+        $needle = trim((string) ($values[0] ?? ''));
+        if ($needle === '') {
+          // Recherche vide : ne matche jamais (contains) / toujours
+          // (not_contains, comme une absence de contrainte).
+          return $op === 'not_contains';
+        }
+        if (!$exists || !is_scalar($value)) {
+          return $op === 'not_contains';
+        }
+        $found = mb_stripos((string) $value, $needle) !== FALSE;
+        return $op === 'contains' ? $found : !$found;
+      }
+
+      case 'gt':
+      case 'gte':
+      case 'lt':
+      case 'lte': {
+        $ref = $values[0] ?? NULL;
+        if (!$exists || !is_numeric($value) || !is_numeric($ref)) {
+          return FALSE;
+        }
+        $actual = (float) $value;
+        $expected = (float) $ref;
+        return match ($op) {
+          'gt' => $actual > $expected,
+          'gte' => $actual >= $expected,
+          'lt' => $actual < $expected,
+          'lte' => $actual <= $expected,
+        };
+      }
+    }
+    return FALSE;
+  }
+
+  /**
+  * Résout le style d'une entité (règles conditionnelles, puis valeur
+  * d'attribut, puis défaut).
+  *
+  * Ordre : 1ère style_rule qui matche (ex. Si (a=1 ET b=2) OU (c=3)
+  * alors rouge/3), puis mapping historique style_attr => styles, puis
+  * default_style, puis défauts d'appel.
+  */
   protected function resolveImportStyle(array $props, array $options, array $styleDefaults): array {
-    if ($options['style_attr'] !== '' && array_key_exists($options['style_attr'], $props) && $props[$options['style_attr']] !== NULL) {
+    $rule = $this->matchingStyleRule($props, $options);
+    if ($rule !== NULL && isset($rule['style']) && is_array($rule['style']) && $rule['style'] !== []) {
+      return $rule['style'];
+    }
+    if (($options['style_attr'] ?? '') !== '' && array_key_exists($options['style_attr'], $props) && $props[$options['style_attr']] !== NULL) {
       $key = (string) $props[$options['style_attr']];
       if (isset($options['styles'][$key])) {
         return $options['styles'][$key];
       }
     }
-    if ($options['default_style'] !== []) {
+    if (($options['default_style'] ?? []) !== []) {
       return $options['default_style'];
     }
     return $styleDefaults;

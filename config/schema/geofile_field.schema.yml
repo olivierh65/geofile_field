@@ -5,3 +5,153 @@ field.widget.settings.geofile_traces_by_file:
     show_attributes:
       type: boolean
       label: 'Show trace attributes under each checkbox'
+
+# Briques réutilisables des jeux de règles (filtre OU-de-ET + règles).
+geofile_filter_condition:
+  type: mapping
+  label: 'Condition de filtre'
+  mapping:
+    attr:
+      type: string
+      label: 'Attribut'
+    op:
+      type: string
+      label: 'Opérateur'
+    values:
+      type: sequence
+      label: 'Valeurs'
+      sequence:
+        type: string
+
+geofile_filter_group:
+  type: mapping
+  label: 'Groupe OU'
+  mapping:
+    conditions:
+      type: sequence
+      label: 'Conditions ET'
+      sequence:
+        type: geofile_filter_condition
+
+geofile_filter_groups:
+  type: sequence
+  label: 'Groupes de filtre'
+  sequence:
+    type: geofile_filter_group
+
+geofile_style_entry:
+  type: mapping
+  label: 'Style Leaflet'
+  mapping:
+    color:
+      type: string
+      label: 'Couleur'
+    weight:
+      type: integer
+      label: 'Largeur'
+    dashArray:
+      type: string
+      label: 'Type de trait'
+
+geofile_style_rule:
+  type: mapping
+  label: 'Règle de style conditionnel'
+  mapping:
+    name:
+      type: string
+      label: 'Nom'
+    filter_groups:
+      type: geofile_filter_groups
+      label: 'Condition (SI)'
+    style:
+      type: geofile_style_entry
+      label: 'Style (ALORS)'
+    label:
+      type: string
+      label: 'Libellé'
+
+geofile_label_rule:
+  type: mapping
+  label: 'Règle de label conditionnel'
+  mapping:
+    name:
+      type: string
+      label: 'Nom'
+    filter_groups:
+      type: geofile_filter_groups
+      label: 'Condition (SI)'
+    label:
+      type: string
+      label: 'Gabarit (ALORS)'
+
+geofile_style_pair:
+  type: mapping
+  label: 'Style par valeur'
+  mapping:
+    value:
+      type: string
+      label: 'Valeur'
+    color:
+      type: string
+      label: 'Couleur'
+    weight:
+      type: integer
+      label: 'Largeur'
+    dashArray:
+      type: string
+      label: 'Type de trait'
+    label:
+      type: string
+      label: 'Libellé'
+
+geofile_rules_preset.geofile_rules_preset.*:
+  type: config_entity
+  label: 'Jeu de règles Geofile'
+  mapping:
+    id:
+      type: string
+      label: 'ID'
+    label:
+      type: string
+      label: 'Nom'
+    uuid:
+      type: string
+      label: 'UUID'
+    description:
+      type: string
+      label: 'Description'
+    style_attr:
+      type: string
+      label: 'Attribut de style'
+    styles:
+      type: sequence
+      label: 'Styles par valeur'
+      sequence:
+        type: geofile_style_pair
+    default_style:
+      type: geofile_style_entry
+      label: 'Style par défaut'
+    label_attrs:
+      type: sequence
+      label: 'Attributs du label'
+      sequence:
+        type: string
+    label_sep:
+      type: string
+      label: 'Séparateur'
+    label_template:
+      type: string
+      label: 'Gabarit de label'
+    filter_groups:
+      type: geofile_filter_groups
+      label: 'Filtre'
+    style_rules:
+      type: sequence
+      label: 'Règles de style'
+      sequence:
+        type: geofile_style_rule
+    label_rules:
+      type: sequence
+      label: 'Règles de label'
+      sequence:
+        type: geofile_label_rule

@@ -1,3 +1,11 @@
+import_admin:
+  version: 1.x
+  css:
+    component:
+      css/geofile-import.css: {}
+  dependencies:
+    - core/drupal
+
 traces_by_file:
   version: 1.x
   css:
