@@ -214,7 +214,7 @@ class TraceInspectController extends ControllerBase {
       if ($file instanceof File) {
         $build[$key]['info'] = [
           '#markup' => '<p>' . $this->t('Taille : @size · CRS : @crs · Modifié : @date · <a href=":url">Détail du fichier</a>', [
-            '@size' => format_size((int) $file->getSize()),
+            '@size' => \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.2.0', fn() => \Drupal\Core\StringTranslation\ByteSizeMarkup::create((int) $file->getSize()), fn() => format_size((int) $file->getSize())),
             '@crs' => $this->fileCrsLabel($file),
             '@date' => \Drupal::service('date.formatter')->format((int) $file->getChangedTime(), 'short'),
             ':url' => Url::fromRoute('geofile_field.file_detail', ['file' => $group_fid])->toString(),

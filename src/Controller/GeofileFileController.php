@@ -98,7 +98,7 @@ class GeofileFileController extends ControllerBase {
       ];
       $rows[] = [
         'file' => $file->getFilename(),
-        'size' => format_size((int) $file->getSize()),
+        'size' => \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.2.0', fn() => \Drupal\Core\StringTranslation\ByteSizeMarkup::create((int) $file->getSize()), fn() => format_size((int) $file->getSize())),
         'changed' => \Drupal::service('date.formatter')->format((int) $file->getChangedTime(), 'short'),
         'crs' => $crs,
         'traces' => $traces,
@@ -170,7 +170,7 @@ class GeofileFileController extends ControllerBase {
       '#caption' => $this->t('Fichier : @name', ['@name' => $file_entity->getFilename()]),
       '#rows' => [
         [$this->t('Nom'), $file_entity->getFilename()],
-        [$this->t('Taille'), format_size((int) $file_entity->getSize())],
+        [$this->t('Taille'), \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.2.0', fn() => \Drupal\Core\StringTranslation\ByteSizeMarkup::create((int) $file_entity->getSize()), fn() => format_size((int) $file_entity->getSize()))],
         [$this->t('URI'), (string) $file_entity->getFileUri()],
         [$this->t('Modifié'), \Drupal::service('date.formatter')->format((int) $file_entity->getChangedTime(), 'short')],
         [$this->t('CRS déclaré'), $file_crs . ($needs_reproject ? ' ' . $this->t('(coordonnées natives : reprojection requise pour affichage)') : ' ' . $this->t('(stockage EPSG:4326)') )],
