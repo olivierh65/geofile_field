@@ -364,7 +364,7 @@ class GpkgToGeoJson {
       @$this->fileSystem->delete($tmpUri);
       throw new \RuntimeException('No usable geometry found in this GeoPackage (empty or NULL geometries only).');
     }
-    $this->fileSystem->move($tmpUri, $cacheUri, FileSystemInterface::EXISTS_REPLACE);
+    $this->fileSystem->move($tmpUri, $cacheUri, \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.3.0', fn() => \Drupal\Core\File\FileExists::Replace, fn() => FileSystemInterface::EXISTS_REPLACE));
   }
 
   /**

@@ -5,7 +5,7 @@
   "license": "GPL-2.0-or-later",
   "minimum-stability": "dev",
   "require": {
-    "drupal/core": "^10.2",
+    "drupal/core": "^10.2 || ^11",
     "proj4php/proj4php": "^2.0"
   }
 }

@@ -260,7 +260,7 @@ class TraceController extends ControllerBase {
           // overrides (e.g. s3fs) require the argument by reference.
           $directory = 'public://geofile/';
           $this->fileSystem->prepareDirectory($directory, FileSystemInterface::CREATE_DIRECTORY);
-          $sourceFile = $this->fileRepository->writeData($content, 'public://geofile/' . $filename, FileSystemInterface::EXISTS_RENAME);
+          $sourceFile = $this->fileRepository->writeData($content, 'public://geofile/' . $filename, \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.3.0', fn() => \Drupal\Core\File\FileExists::Rename, fn() => FileSystemInterface::EXISTS_RENAME));
           $sourceFile->setPermanent();
           $sourceFile->save();
         }
