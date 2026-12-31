@@ -285,6 +285,15 @@ class TraceController extends ControllerBase {
       }
     }
 
+    // Parse survey date: NULL when absent or unparseable (never 1970-01-01).
+    $traceDateValue = NULL;
+    if (is_string($trace_date) && $trace_date !== '') {
+      $parsed = strtotime($trace_date);
+      if ($parsed !== FALSE) {
+        $traceDateValue = (int) $parsed;
+      }
+    }
+
     $storage = $this->entityTypeManagerService->getStorage('geofile_trace');
     $trace = $storage->create([
       'label' => $cleanLabel,
@@ -298,7 +307,7 @@ class TraceController extends ControllerBase {
       'bbox_maxx' => $bbox[2],
       'bbox_maxy' => $bbox[3],
       'description' => $description,
-      'trace_date' => $trace_date !== '' ? (int) strtotime($trace_date) : NULL,
+      'trace_date' => $traceDateValue,
       'status' => $status,
       'attrs' => json_encode($attrs, JSON_UNESCAPED_UNICODE),
       'style' => json_encode($style, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
