@@ -206,6 +206,32 @@ class GeofileTrace extends RevisionableContentEntityBase {
       ->setDisplayConfigurable('form', FALSE)
       ->setDisplayConfigurable('view', FALSE);
 
+    $fields['description'] = BaseFieldDefinition::create('string_long')
+      ->setLabel(t('Description'))
+      ->setDescription(t('Free-form description of the trace.'))
+      ->setRevisionable(TRUE)
+      ->setDisplayConfigurable('form', FALSE)
+      ->setDisplayConfigurable('view', FALSE);
+
+    $fields['trace_date'] = BaseFieldDefinition::create('timestamp')
+      ->setLabel(t('Survey date'))
+      ->setDescription(t('Date of the trace survey / relevé (not the database creation date).'))
+      ->setRevisionable(TRUE)
+      ->setDisplayConfigurable('form', FALSE)
+      ->setDisplayConfigurable('view', FALSE);
+
+    $fields['status'] = BaseFieldDefinition::create('list_string')
+      ->setLabel(t('Status'))
+      ->setDescription(t('Type of survey: GPS survey or map survey.'))
+      ->setRevisionable(TRUE)
+      ->setSetting('allowed_values', [
+        'gps' => 'Relevé GPS',
+        'map' => 'Relevé sur carte',
+        'other' => 'Autre',
+      ])
+      ->setDisplayConfigurable('form', FALSE)
+      ->setDisplayConfigurable('view', FALSE);
+
     return $fields;
   }
 

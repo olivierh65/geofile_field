@@ -187,6 +187,14 @@ class TraceController extends ControllerBase {
     // Reuse save logic on a fresh entity, then attach.
     $geojson = $request->request->get('geojson') ?? $request->query->get('geojson');
     $label = (string) ($request->request->get('label') ?? $request->query->get('label') ?? 'Trace');
+    $description = $request->request->get('description') ?? $request->query->get('description') ?? '';
+    $trace_date = $request->request->get('trace_date') ?? $request->query->get('trace_date') ?? '';
+    $status = $request->request->get('status') ?? $request->query->get('status') ?? '';
+    // Validate status against allowed values.
+    $allowedStatus = ['gps', 'map', 'other'];
+    if ($status !== '' && !in_array($status, $allowedStatus, TRUE)) {
+      $status = '';
+    }
     if (!is_string($geojson) || $geojson === '') {
       return new JsonResponse(['success' => FALSE, 'message' => 'Missing GeoJSON payload.'], Response::HTTP_BAD_REQUEST);
     }
@@ -213,6 +221,13 @@ class TraceController extends ControllerBase {
     if ($bbox === NULL) {
       return new JsonResponse(['success' => FALSE, 'message' => 'Cannot compute bounding box.'], Response::HTTP_BAD_REQUEST);
     }
+    // Build attrs from GeoJSON properties (top-level or first feature).
+    $attrs = $decoded['properties'] ?? (($decoded['features'] ?? [])[0]['properties'] ?? []);
+    if (!is_array($attrs)) {
+      $attrs = [];
+    }
+    // Optional: keep existing properties from an already-created trace if re-saving.
+    // (For new traces, attrs start from the incoming GeoJSON properties.)
 
     // Optional: attach to an existing source file.
     $sourceFile = NULL;
@@ -282,7 +297,10 @@ class TraceController extends ControllerBase {
       'bbox_miny' => $bbox[1],
       'bbox_maxx' => $bbox[2],
       'bbox_maxy' => $bbox[3],
-      'attrs' => json_encode([], JSON_UNESCAPED_UNICODE),
+      'description' => $description,
+      'trace_date' => $trace_date !== '' ? (int) strtotime($trace_date) : NULL,
+      'status' => $status,
+      'attrs' => json_encode($attrs, JSON_UNESCAPED_UNICODE),
       'style' => json_encode($style, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'source_file' => $sourceFile ? $sourceFile->id() : NULL,
       'source_format' => 'geojson',
@@ -814,6 +832,10 @@ class TraceController extends ControllerBase {
     catch (\Exception) {
       $sourceName = '';
     }
+    // New fields: description, trace_date (UNIX timestamp int or null), status.
+    $description = (string) ($trace->get('description')->value ?? '');
+    $traceDate = $trace->get('trace_date')->value;
+    $status = (string) ($trace->get('status')->value ?? '');
     return [
       'type' => 'Feature',
       'id' => (int) $trace->id(),
@@ -828,6 +850,9 @@ class TraceController extends ControllerBase {
         '_style_group' => $styleGroupId ? (int) $styleGroupId : NULL,
         '_source' => $sourceName,
         '_source_fid' => $sourceFid,
+        '_description' => $description,
+        '_trace_date' => $traceDate !== NULL && $traceDate !== '' ? (int) $traceDate : NULL,
+        '_status' => $status,
         // Rendu dual : trace éditable => SVG, fond non éditable => Canvas.
         '_editable' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND,
         '_renderer' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND ? 'svg' : 'canvas',

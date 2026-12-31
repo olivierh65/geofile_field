@@ -40,6 +40,29 @@ function _geofile_field_ensure_traces_widget(): void {
 }
 
 /**
+ * Installs the geofile_trace description / trace_date / status base fields.
+ *
+ * description : free-form trace description (distinct from the label / name).
+ * trace_date   : survey / relevé date — distinct from the database
+ *                created/changed timestamps.
+ * status       : type of survey (gps / map / other).
+ *
+ * Idempotent: installs only fields that are not yet stored.
+ */
+function geofile_field_update_10004(): void {
+  $manager = \Drupal::entityDefinitionUpdateManager();
+  $definitions = \Drupal::service('entity_field.manager')->getBaseFieldDefinitions('geofile_trace');
+  foreach (['description', 'trace_date', 'status'] as $name) {
+    if ($manager->getFieldStorageDefinition($name, 'geofile_trace')) {
+      continue;
+    }
+    if (isset($definitions[$name])) {
+      $manager->installFieldStorageDefinition($name, 'geofile_trace', 'geofile_field', $definitions[$name]);
+    }
+  }
+}
+
+/**
  * Installs the geofile_trace.crs base field (original CRS storage).
  *
  * Geometries are normalized to EPSG:4326 at import; this field keeps the
