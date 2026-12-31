@@ -1026,7 +1026,7 @@ class TraceInspectController extends ControllerBase {
     if ($fid > 0 && $this->currentUserService->hasPermission('download geofile source')) {
       $links['source'] = [
         'title' => $this->t('Source'),
-        'url' => Url::fromRoute('geofile_field.source', ['trace' => $trace->id()]),
+        'url' => Url::fromRoute('leaflet_edit.source', ['trace' => $trace->id()]),
       ];
     }
     return $links;

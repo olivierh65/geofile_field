@@ -13,3 +13,14 @@ services:
       - '@geofield.geophp'
       - '@file.usage'
       - '@geofile_field.gpkg_converter'
+  geofile_field.trace_manager:
+    class: Drupal\geofile_field\Service\TraceManager
+    arguments:
+      - '@entity_type.manager'
+      - '@geofield.geophp'
+      - '@current_user'
+      - '@file.repository'
+      - '@file_system'
+      - '@cache_tags.invalidator'
+      - '@datetime.time'
+      - '@csrf_token'
