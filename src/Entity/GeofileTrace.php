@@ -158,14 +158,6 @@ class GeofileTrace extends RevisionableContentEntityBase {
       ->setDisplayConfigurable('form', FALSE)
       ->setDisplayConfigurable('view', TRUE);
 
-    $fields['style_group'] = BaseFieldDefinition::create('entity_reference')
-      ->setLabel(t('Style group'))
-      ->setDescription(t('Legacy shared style group (points grouping). Kept for storage only, hidden from the form.'))
-      ->setRevisionable(TRUE)
-      ->setSetting('target_type', 'geofile_style_group')
-      ->setDisplayConfigurable('form', FALSE)
-      ->setDisplayConfigurable('view', TRUE);
-
     $fields['source_file'] = BaseFieldDefinition::create('entity_reference')
       ->setLabel(t('Source file'))
       ->setDescription(t('Original archived import file (downloadable under rights).'))
