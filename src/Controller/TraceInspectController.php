@@ -14,8 +14,11 @@ use Drupal\geofield\GeoPHP\GeoPHPInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Drupal\Core\Ajax\AjaxResponse;
 use Drupal\Core\Ajax\OpenModalDialogCommand;
+use Drupal\geofile_field\Service\TraceManager;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
@@ -53,6 +56,7 @@ class TraceInspectController extends ControllerBase {
     protected EntityTypeManagerInterface $entityTypeManagerService,
     protected GeoPHPInterface $geoPhp,
     protected AccountProxyInterface $currentUserService,
+    protected TraceManager $traceManager,
   ) {}
 
   /**
@@ -63,6 +67,7 @@ class TraceInspectController extends ControllerBase {
       $container->get('entity_type.manager'),
       $container->get('geofield.geophp'),
       $container->get('current_user'),
+      $container->get('geofile_field.trace_manager'),
     );
   }
 
@@ -835,6 +840,21 @@ class TraceInspectController extends ControllerBase {
   }
 
   /**
+   * Télécharge le fichier source archivé d'une trace.
+   */
+  public function source(int $trace): Response {
+    if (!$this->currentUserService->hasPermission('download geofile source')) {
+      throw new AccessDeniedHttpException();
+    }
+    $data = $this->traceManager->getSourceDownloadData($trace);
+    $response = new BinaryFileResponse($data['path']);
+    $response->setContentDisposition('attachment', $data['filename']);
+    $response->headers->set('Content-Type', 'application/octet-stream');
+    $response->setPrivate();
+    return $response;
+  }
+
+  /**
    * Popup modale de contrôle d'une trace (depuis le détail fichier).
    *
    * Affiche identité/options, géométrie (résumé + WKT aperçu), attributs,
@@ -1026,7 +1046,7 @@ class TraceInspectController extends ControllerBase {
     if ($fid > 0 && $this->currentUserService->hasPermission('download geofile source')) {
       $links['source'] = [
         'title' => $this->t('Source'),
-        'url' => Url::fromRoute('leaflet_edit.source', ['trace' => $trace->id()]),
+        'url' => Url::fromRoute('geofile_field.trace_source', ['trace' => $trace->id()]),
       ];
     }
     return $links;
@@ -1206,10 +1226,14 @@ class TraceInspectController extends ControllerBase {
    * @return int[]
    */
   protected function attachedMapIds(GeofileTrace $entity, int $limit): array {
+    $bundles = $this->traceManager->nodeBundlesWithTraces();
+    if ($bundles === []) {
+      return [];
+    }
     try {
       return array_values(array_map('intval', $this->entityTypeManagerService->getStorage('node')->getQuery()
         ->accessCheck(TRUE)
-        ->condition('type', 'leaflet_map_editor')
+        ->condition('type', $bundles, 'IN')
         ->condition('field_geofile_traces', (int) $entity->id())
         ->range(0, max(1, $limit))
         ->execute()));

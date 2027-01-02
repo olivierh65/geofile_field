@@ -8,6 +8,7 @@ use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Component\Utility\DeprecationHelper;
 use Drupal\Core\Access\CsrfTokenGenerator;
 use Drupal\Core\Cache\CacheTagsInvalidatorInterface;
+use Drupal\Core\Entity\EntityFieldManagerInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileExists;
 use Drupal\Core\File\FileSystemInterface;
@@ -25,8 +26,9 @@ use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
  * Business logic for geofile traces: create, update, query, serialize.
  *
  * This service is the data-layer API of geofile_field. HTTP controllers
- * (in geofile_field for admin, in leaflet_edit for the map editor) stay
- * thin: they read the Request, call this manager and build the response.
+ * (in geofile_field for admin, in map editor modules such as leaflet_edit
+ * or maplibre_geofile) stay thin: they read the Request, call this manager
+ * and build the response.
  *
  * Error contract:
  * - \InvalidArgumentException: invalid user input -> HTTP 400. The message
@@ -63,7 +65,24 @@ class TraceManager {
     protected CacheTagsInvalidatorInterface $cacheTagsInvalidator,
     protected TimeInterface $time,
     protected CsrfTokenGenerator $csrfTokenGenerator,
+    protected EntityFieldManagerInterface $entityFieldManager,
   ) {}
+
+  /**
+   * Node bundles carrying the shared field_geofile_traces field.
+   *
+   * Detected from the field map instead of hardcoding a content type, so
+   * any map bundle (leaflet_map_editor, maplibre_map, future ones) is
+   * supported without touching geofile_field.
+   *
+   * @return string[]
+   *   Node bundle machine names. Empty when no bundle carries the field.
+   */
+  public function nodeBundlesWithTraces(): array {
+    $map = $this->entityFieldManager->getFieldMap();
+    $bundles = $map['node']['field_geofile_traces']['bundles'] ?? [];
+    return array_values(array_map('strval', array_keys($bundles)));
+  }
 
   /**
    * Loads a trace by id or throws a 404.
@@ -701,18 +720,23 @@ class TraceManager {
   }
 
   /**
-   * Returns a CSRF token for a leaflet-edit path.
+   * Returns a CSRF token for an internal route path.
    *
-   * The CSRF check validates against the exact route path
-   * (e.g. 'leaflet-edit/trace/848'), so the JS fetches a token per URL:
-   * GET /leaflet-edit/csrf-token?path=leaflet-edit/trace/848
+   * The CSRF check validates against the exact route path (e.g.
+   * 'leaflet-edit/trace/848' or 'maplibre-geofile/trace/848'), so the map
+   * editor JS fetches a token per URL via the companion module's
+   * csrf-token endpoint. Any safe internal path is accepted, regardless
+   * of the map editor implementing it.
    */
   public function getCsrfToken(string $path): string {
     if (!$this->currentUserService->hasPermission('view geofile traces')) {
       throw new AccessDeniedHttpException();
     }
-    $path = ltrim($path, '/');
-    if ($path === '' || !preg_match('#^leaflet-edit/(trace|traces|background|source|files)(/|$)#', $path)) {
+    $path = ltrim(trim($path), '/');
+    if ($path === ''
+      || str_contains($path, '..')
+      || str_contains($path, '//')
+      || !preg_match('#^[A-Za-z0-9._~/-]+$#', $path)) {
       throw new NotFoundHttpException('Invalid path.');
     }
     return $this->csrfTokenGenerator->get($path);
@@ -848,9 +872,13 @@ class TraceManager {
       return TRUE;
     }
     // Fallback: view access on at least one attached map node.
+    $bundles = $this->nodeBundlesWithTraces();
+    if ($bundles === []) {
+      return FALSE;
+    }
     $nids = $this->entityTypeManagerService->getStorage('node')->getQuery()
       ->accessCheck(TRUE)
-      ->condition('type', 'leaflet_map_editor')
+      ->condition('type', $bundles, 'IN')
       ->condition('field_geofile_traces', $trace->id())
       ->range(0, 1)
       ->execute();

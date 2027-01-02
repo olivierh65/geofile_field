@@ -13,6 +13,7 @@ use Drupal\file\Entity\File;
 use Drupal\geofile_field\Entity\GeofileRulesPreset;
 use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\Service\GeofileImporter;
+use Drupal\geofile_field\Service\TraceManager;
 use Drupal\node\NodeInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
@@ -67,6 +68,7 @@ class GeoJsonImportForm extends FormBase {
   public function __construct(
     protected EntityTypeManagerInterface $entityTypeManager,
     protected GeofileImporter $importer,
+    protected TraceManager $traceManager,
   ) {}
 
   /**
@@ -76,6 +78,7 @@ class GeoJsonImportForm extends FormBase {
     return new static(
       $container->get('entity_type.manager'),
       $container->get('geofile_field.importer'),
+      $container->get('geofile_field.trace_manager'),
     );
   }
 
@@ -91,13 +94,17 @@ class GeoJsonImportForm extends FormBase {
    */
   public function buildForm(array $form, FormStateInterface $form_state): array {
     $form['#attached']['library'][] = 'geofile_field/import_admin';
+    // Any node bundle carrying field_geofile_traces can receive the
+    // imported traces (leaflet_map_editor, maplibre_map, ...).
+    $bundles = $this->traceManager->nodeBundlesWithTraces();
     $form['node'] = [
       '#type' => 'entity_autocomplete',
       '#title' => $this->t('Map (optional)'),
-      '#description' => $this->t('Leaflet map node the imported traces will be attached to. Leave empty to import into the shared trace library without attaching to any map.'),
+      '#description' => $this->t('Map node the imported traces will be attached to. Leave empty to import into the shared trace library without attaching to any map.'),
       '#target_type' => 'node',
+      '#access' => $bundles !== [],
       '#selection_settings' => [
-        'target_bundles' => ['leaflet_map_editor'],
+        'target_bundles' => $bundles,
       ],
       '#required' => FALSE,
     ];
@@ -2066,6 +2073,15 @@ class GeoJsonImportForm extends FormBase {
     $trigger = $form_state->getTriggeringElement();
     if (is_array($trigger) && !empty($trigger['#geofile_manage'])) {
       return;
+    }
+    $nid = (int) $form_state->getValue('node');
+    if ($nid > 0) {
+      $node = $this->entityTypeManager->getStorage('node')->load($nid);
+      if (!$node instanceof NodeInterface
+        || !$node->hasField('field_geofile_traces')
+        || !in_array($node->bundle(), $this->traceManager->nodeBundlesWithTraces(), TRUE)) {
+        $form_state->setErrorByName('node', $this->t('The selected node cannot hold geofile traces.'));
+      }
     }
     $fid = $this->inputFid($form_state);
     if (!$fid) {

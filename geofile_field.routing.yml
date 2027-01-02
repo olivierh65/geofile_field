@@ -110,3 +110,12 @@ geofile_field.trace_compare:
   requirements:
     _permission: 'view geofile traces'
     trace: '\d+'
+
+geofile_field.trace_source:
+  path: '/admin/content/geofile-traces/{trace}/source'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\TraceInspectController::source'
+    _title: 'Télécharger le fichier source'
+  requirements:
+    _permission: 'download geofile source'
+    trace: '\d+'

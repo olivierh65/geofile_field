@@ -13,8 +13,9 @@ use Drupal\Core\Session\AccountInterface;
  * Access control handler for Geofile trace entities.
  *
  * View falls back to node.view access on at least one attached map node
- * (resolved via the entity_reference field on leaflet_map_editor nodes);
- * edit/save/delete use the dedicated geofile permissions.
+ * (resolved via the entity_reference field on any node bundle carrying
+ * field_geofile_traces); edit/save/delete use the dedicated geofile
+ * permissions.
  */
 class GeofileTraceAccessControlHandler extends EntityAccessControlHandler {
 
