@@ -1,0 +1,30 @@
+uuid: 6ef45d4b-d466-4c4d-b50b-7fe1f3f09ed1
+langcode: fr
+status: true
+dependencies:
+  config:
+    - field.storage.node.field_geofile_file_links
+    - node.type.maplibre_map
+_core:
+  default_config_hash: '-I9IuQI2KBHe0xwEfTam3gPmJJTpZl5ExUmpFBRBA'
+id: node.maplibre_map.field_geofile_file_links
+field_name: field_geofile_file_links
+entity_type: node
+bundle: maplibre_map
+label: 'GeoFile source file links'
+description: 'Link GeoFile source files to this map, with per-link style and display name.'
+required: false
+translatable: false
+default_value: {}
+default_value_callback: ''
+settings:
+  handler: 'default:file'
+  handler_settings:
+    target_bundles:
+      file: file
+    sort:
+      field: _none
+      direction: ASC
+    auto_create: false
+    auto_create_bundle: file
+field_type: geofile_file_reference

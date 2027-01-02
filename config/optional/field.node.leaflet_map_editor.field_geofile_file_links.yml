@@ -1,0 +1,30 @@
+uuid: 1f7c0384-725f-4571-aca7-1ecf588bc256
+langcode: en
+status: true
+dependencies:
+  config:
+    - field.storage.node.field_geofile_file_links
+    - node.type.leaflet_map_editor
+_core:
+  default_config_hash: '09a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6'
+id: node.leaflet_map_editor.field_geofile_file_links
+field_name: field_geofile_file_links
+entity_type: node
+bundle: leaflet_map_editor
+label: 'GeoFile source file links'
+description: 'Link GeoFile source files to this map, with per-link style and display name.'
+required: false
+translatable: false
+default_value: {}
+default_value_callback: ''
+settings:
+  handler: 'default:file'
+  handler_settings:
+    target_bundles:
+      file: file
+    sort:
+      field: _none
+      direction: ASC
+    auto_create: false
+    auto_create_bundle: file
+field_type: geofile_file_reference

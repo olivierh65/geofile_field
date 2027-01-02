@@ -200,3 +200,25 @@ function geofile_field_update_10006(): string {
   }
   return (string) t('Aligned the MIME type of @n GeoJSON/GPX file(s).', ['@n' => $changed]);
 }
+
+/**
+ * Installs the geofile_file_links field storage definition.
+ *
+ * The geofile_file_reference field type carries per-link columns
+ * (style_id, display_name). This hook installs its storage schema and
+ * clears entity caches so the bundle instances imported with the module
+ * (config/optional) become active.
+ */
+function geofile_field_update_10007(): string {
+  $manager = \Drupal::entityDefinitionUpdateManager();
+  $definitions = \Drupal::service('entity_field.manager')
+    ->getFieldStorageDefinitions('node');
+  if (isset($definitions['field_geofile_file_links'])) {
+    $storage_def = $definitions['field_geofile_file_links'];
+    if (!$manager->getFieldStorageDefinition('field_geofile_file_links', 'node')) {
+      $manager->installFieldStorageDefinition('field_geofile_file_links', 'node', 'geofile_field', $storage_def);
+    }
+  }
+  \Drupal::service('cache_tags.invalidator')->invalidateTags(['entity_field_info']);
+  return (string) t('Installed field_geofile_file_links field storage definition.');
+}
