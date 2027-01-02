@@ -15,6 +15,7 @@ use Drupal\file\Entity\File;
 use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\Service\GeofileImporter;
 use Drupal\geofile_field\Service\TraceManager;
+use Drupal\geofile_styles\Traits\GeofileImportConfigTrait;
 use Drupal\node\NodeInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
@@ -47,6 +48,7 @@ use Symfony\Component\DependencyInjection\ContainerInterface;
  * configuration UI.
  */
 class GeoJsonImportForm extends FormBase {
+  use GeofileImportConfigTrait;
   /**
    * Key path of the container holding the currently built import controls.
    *
