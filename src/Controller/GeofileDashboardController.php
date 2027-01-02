@@ -132,12 +132,16 @@ class GeofileDashboardController extends ControllerBase {
       }
     }
 
-    // Config entity presets.
-    $preset_storage = $this->entityTypeManagerService->getStorage('geofile_rules_preset');
-    $preset_ids = $preset_storage->getQuery()
-      ->accessCheck(FALSE)
-      ->execute();
-    $presets = count($preset_ids);
+    // Config entity presets (provided by geofile_styles; count only when
+    // the module is present so the dashboard works without it).
+    $presets = NULL;
+    if (\Drupal::moduleHandler()->moduleExists('geofile_styles')) {
+      $preset_storage = $this->entityTypeManagerService->getStorage('geofile_rules_preset');
+      $preset_ids = $preset_storage->getQuery()
+        ->accessCheck(FALSE)
+        ->execute();
+      $presets = count($preset_ids);
+    }
 
     return [
       'source_files' => $source_files,
@@ -226,11 +230,11 @@ class GeofileDashboardController extends ControllerBase {
         'icon' => 'search',
       ];
     }
-    if ($can_import) {
+    if ($can_import && \Drupal::moduleHandler()->moduleExists('geofile_styles')) {
       $cards[] = [
         'title' => $this->t('Rules presets'),
         'description' => $this->t('Saved import rules (filters, styles, labels). Apply, edit, or delete presets used during import.'),
-        'route' => 'geofile_field.presets',
+        'route' => 'geofile_styles.presets',
         'icon' => 'settings',
       ];
     }

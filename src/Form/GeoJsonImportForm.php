@@ -12,11 +12,9 @@ use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\TempStore\PrivateTempStoreFactory;
 use Drupal\Core\Url;
 use Drupal\file\Entity\File;
-use Drupal\geofile_field\Entity\GeofileRulesPreset;
 use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\Service\GeofileImporter;
 use Drupal\geofile_field\Service\TraceManager;
-use Drupal\geofile_styles\Traits\GeofileImportConfigTrait;
 use Drupal\node\NodeInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
@@ -40,10 +38,15 @@ use Symfony\Component\DependencyInjection\ContainerInterface;
  * optional complex import filter (OR-groups of AND-conditions with
  * extended operators: match, exclusion, contains, numeric comparisons,
  * empty / not empty).
+ *
+ * The style / label / filter / preset configuration section is owned by
+ * the geofile_styles module (soft integration): when installed, its
+ * geofile_styles.import_config_builder service is injected and drives the
+ * config section, and the AJAX/submit callbacks below delegate to it.
+ * Without geofile_styles, this form imports with default options and no
+ * configuration UI.
  */
 class GeoJsonImportForm extends FormBase {
-  use GeofileImportConfigTrait;
-
   /**
    * Key path of the container holding the currently built import controls.
    *
@@ -52,11 +55,20 @@ class GeoJsonImportForm extends FormBase {
    */
   protected array $currentPrefix = [];
 
+  /**
+   * Import configuration builder from geofile_styles (style / label /
+   * filter / preset section), NULL when the module is not installed.
+   *
+   * @var \Drupal\geofile_styles\Service\GeofileImportConfigBuilder|null
+   */
+  protected $importConfig = NULL;
+
   public function __construct(
     protected EntityTypeManagerInterface $entityTypeManager,
     protected GeofileImporter $importer,
     protected TraceManager $traceManager,
     protected PrivateTempStoreFactory $tempStoreFactory,
+    $importConfig = NULL,
   ) {}
 
   /**
@@ -68,6 +80,9 @@ class GeoJsonImportForm extends FormBase {
       $container->get('geofile_field.importer'),
       $container->get('geofile_field.trace_manager'),
       $container->get('tempstore.private'),
+      $container->has('geofile_styles.import_config_builder')
+        ? $container->get('geofile_styles.import_config_builder')
+        : NULL,
     );
   }
 
@@ -180,8 +195,12 @@ class GeoJsonImportForm extends FormBase {
     ];
 
     $analysis = $this->currentAnalysis($form_state);
-    if ($analysis !== NULL) {
-      $this->buildConfigSection($container['config_wrapper'], $form_state, $analysis);
+    if ($analysis !== NULL && $this->importConfig !== NULL) {
+      // The style / label / filter / preset section belongs to
+      // geofile_styles: its builder fills the wrapper (and shares the
+      // same embed prefix so its paths match the form's).
+      $this->importConfig->setPrefix($prefix);
+      $this->importConfig->configSection($container['config_wrapper'], $form_state, $analysis);
     }
     if ($prefix !== []) {
       $this->rewriteCallbacks($container);
@@ -211,6 +230,331 @@ class GeoJsonImportForm extends FormBase {
       }
     }
     unset($child);
+  }
+
+
+  /* ----------------------------------------------------------------
+   * Import plumbing (moved here from the geofile_styles trait so this
+   * module works without it; the styles-side config lives in the
+   * injected builder when geofile_styles is installed).
+   * ------------------------------------------------------------------ */
+
+  /**
+   * Absolute path of a config key in the form state.
+   */
+  public function valuePath(FormStateInterface $form_state, string|array $parts): array {
+    $prefix = $form_state->get('geofile_import_prefix');
+    $prefix = is_array($prefix) ? $prefix : [];
+    $parts = is_array($parts) ? $parts : [$parts];
+    return array_merge($prefix, $parts);
+  }
+
+  /**
+   * Safe nested read of a form-state value.
+   */
+  protected function val(FormStateInterface $form_state, array $parts, mixed $default = NULL): mixed {
+    return $form_state->getValue($this->valuePath($form_state, $parts), $default);
+  }
+
+  /**
+   * Safe nested write of a form-state value.
+   */
+  protected function setVal(FormStateInterface $form_state, array $parts, mixed $value): void {
+    $form_state->setValue($this->valuePath($form_state, $parts), $value);
+  }
+
+  /**
+   * Section of the form addressed through the form-state prefix.
+   */
+  protected function formSection(array &$form, FormStateInterface $form_state, array $parts = []): array {
+    $section = NestedArray::getValue($form, $this->valuePath($form_state, $parts));
+    return is_array($section) ? $section : [];
+  }
+
+  /**
+   * Current analysis ({fid, info}), restored from the user tempstore.
+   */
+  protected function currentAnalysis(FormStateInterface $form_state): ?array {
+    $analysis = $form_state->get('geofile_analysis');
+    $current_fid = $this->inputFid($form_state);
+    if (!is_array($analysis) || empty($analysis['fid']) || empty($analysis['info'])) {
+      // Le form state ne survit pas entre deux requêtes AJAX/soumission :
+      // l'analyse est conservée dans le private tempstore de l'utilisateur.
+      // Restauration seulement si le formulaire cible le même fichier, ou
+      // si un bouton de gestion de la config (#geofile_manage) vient de
+      // déclencher un rebuild dont le limit_validation_errors a retiré la
+      // valeur du champ fichier : sans ces garde-fous, une analyse faite
+      // ailleurs (formulaire admin, autre node) s'afficherait dès
+      // l'ouverture d'un formulaire vierge.
+      $trigger = $form_state->getTriggeringElement();
+      $manage = is_array($trigger) && !empty($trigger['#geofile_manage']);
+      if (!$manage && $current_fid <= 0) {
+        return NULL;
+      }
+      $stored = $this->tempStoreFactory->get('geofile_field.import')->get('current_analysis');
+      if (is_array($stored) && !empty($stored['fid']) && !empty($stored['info'])) {
+        $analysis = $stored;
+        $form_state->set('geofile_analysis', $analysis);
+      }
+      else {
+        return NULL;
+      }
+    }
+    if ($current_fid && (int) $analysis['fid'] !== $current_fid) {
+      // Nouveau fichier depuis l'analyse : résultats obsolètes.
+      $form_state->set('geofile_analysis', NULL);
+      return NULL;
+    }
+    return $analysis;
+  }
+
+  /**
+   * Stores the analysis in form state and user tempstore.
+   */
+  protected function storeAnalysis(FormStateInterface $form_state, int $fid, array $info): void {
+    $analysis = ['fid' => $fid, 'info' => $info];
+    $form_state->set('geofile_analysis', $analysis);
+    $this->tempStoreFactory->get('geofile_field.import')->set('current_analysis', $analysis);
+  }
+
+  /**
+   * Uploaded file id from the (nested) file element value.
+   */
+  protected function inputFid(FormStateInterface $form_state): int {
+    $raw = $this->val($form_state, ['file']);
+    if (!is_array($raw)) {
+      $raw = [$raw];
+    }
+    elseif (isset($raw['fids'])) {
+      $raw = (array) $raw['fids'];
+    }
+    foreach ($raw as $candidate) {
+      if (is_numeric($candidate) && (int) $candidate > 0) {
+        return (int) $candidate;
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * Human description of the analysis CRS (mixed values => reprojected).
+   */
+  protected function describeCrs(array $info): string {
+    $values = $info['crs_values'] ?? [];
+    if (!is_array($values) || $values === []) {
+      return (string) ($info['crs'] ?? 'EPSG:4326');
+    }
+    $all = array_unique(array_merge([(string) ($info['crs'] ?? 'EPSG:4326')], array_keys($values)));
+    return implode(' + ', $all) . ' ' . $this->t('(reprojection par entité)');
+  }
+
+  /* ----------------------------------------------------------------
+   * Delegators to the geofile_styles import config builder (style /
+   * label / filter / preset section). AJAX '::method' callbacks and
+   * the embedded-form proxy resolve on this form object, so each
+   * public config callback forwards to the builder when installed and
+   * no-ops (or returns the empty section) otherwise.
+   * ------------------------------------------------------------------ */
+
+  /**
+   * Delegates the 'refreshFilterGroups' config callback to geofile_styles' builder.
+   */
+  public function refreshFilterGroups(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshFilterGroups($form, $form_state);
+    }
+    return [];
+  }
+
+  /**
+   * Delegates the 'refreshRuleGroups' config callback to geofile_styles' builder.
+   */
+  public function refreshRuleGroups(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshRuleGroups($form, $form_state);
+    }
+    return [];
+  }
+
+  /**
+   * Delegates the 'refreshFilterConditionValues' config callback to geofile_styles' builder.
+   */
+  public function refreshFilterConditionValues(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshFilterConditionValues($form, $form_state);
+    }
+    return [];
+  }
+
+  /**
+   * Delegates the 'refreshRuleConditionValues' config callback to geofile_styles' builder.
+   */
+  public function refreshRuleConditionValues(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshRuleConditionValues($form, $form_state);
+    }
+    return [];
+  }
+
+  /**
+   * Delegates the 'refreshStyleValues' config callback to geofile_styles' builder.
+   */
+  public function refreshStyleValues(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshStyleValues($form, $form_state);
+    }
+    return [];
+  }
+
+  /**
+   * Delegates the 'refreshRulesSection' config callback to geofile_styles' builder.
+   */
+  public function refreshRulesSection(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshRulesSection($form, $form_state);
+    }
+    return [];
+  }
+
+  /**
+   * Delegates the 'addFilterGroup' config callback to geofile_styles' builder.
+   */
+  public function addFilterGroup(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->addFilterGroup($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'removeFilterGroup' config callback to geofile_styles' builder.
+   */
+  public function removeFilterGroup(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->removeFilterGroup($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'addFilterCondition' config callback to geofile_styles' builder.
+   */
+  public function addFilterCondition(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->addFilterCondition($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'removeFilterCondition' config callback to geofile_styles' builder.
+   */
+  public function removeFilterCondition(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->removeFilterCondition($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'addRule' config callback to geofile_styles' builder.
+   */
+  public function addRule(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->addRule($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'removeRule' config callback to geofile_styles' builder.
+   */
+  public function removeRule(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->removeRule($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'addRuleGroup' config callback to geofile_styles' builder.
+   */
+  public function addRuleGroup(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->addRuleGroup($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'removeRuleGroup' config callback to geofile_styles' builder.
+   */
+  public function removeRuleGroup(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->removeRuleGroup($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'addRuleCondition' config callback to geofile_styles' builder.
+   */
+  public function addRuleCondition(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->addRuleCondition($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'removeRuleCondition' config callback to geofile_styles' builder.
+   */
+  public function removeRuleCondition(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->removeRuleCondition($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'applyPreset' config callback to geofile_styles' builder.
+   */
+  public function applyPreset(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->applyPreset($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'savePreset' config callback to geofile_styles' builder.
+   */
+  public function savePreset(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->savePreset($form, $form_state);
+    }
+  }
+
+  /**
+   * Delegates the 'deletePreset' config callback to geofile_styles' builder.
+   */
+  public function deletePreset(array &$form, FormStateInterface $form_state): void {
+    if ($this->importConfig !== NULL) {
+      $this->importConfig->deletePreset($form, $form_state);
+    }
+  }
+
+  /**
+   * AJAX callback of the Analyze button: returns the rebuilt config section.
+   */
+  public function refreshConfig(array &$form, FormStateInterface $form_state): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->refreshConfig($form, $form_state);
+    }
+    // Without the styles module there is no config section: return the
+    // (empty) wrapper so the ajax command still finds its element.
+    return $this->formSection($form, $form_state, ['config_wrapper']);
+  }
+
+  /**
+   * Import options (styles / labels / filters / rules) for the batch.
+   *
+   * Neutral defaults without the geofile_styles module.
+   */
+  public function buildImportOptions(FormStateInterface $form_state, int $fid): array {
+    if ($this->importConfig !== NULL) {
+      return $this->importConfig->buildImportOptions($form_state, $fid);
+    }
+    return GeofileImporter::normalizeImportOptions([]);
   }
 
   /**
@@ -349,12 +693,11 @@ class GeoJsonImportForm extends FormBase {
       }
       // Filtre complexe : chaque condition typée doit être renseignée,
       // sinon elle ne matcherait jamais (ou filtrerait tout).
+      // (Validation portée par le builder geofile_styles : sans le module,
+      // aucune section de configuration n'a été affichée, rien à valider.)
       $analysis = $this->currentAnalysis($form_state);
-      if (is_array($analysis) && ($analysis['fid'] ?? 0) === (int) $fid) {
-        $cfg = $this->cfgValues($form_state);
-        $this->validateFilterGroups($form_state, $this->inputFilterGroups($cfg));
-        $this->validateRules($form_state, $cfg, 'style_rules');
-        $this->validateRules($form_state, $cfg, 'label_rules');
+      if (is_array($analysis) && ($analysis['fid'] ?? 0) === (int) $fid && $this->importConfig !== NULL) {
+        $this->importConfig->validateConfig($form_state);
       }
     }
     catch (\Exception $e) {
