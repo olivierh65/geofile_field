@@ -4,6 +4,10 @@ services:
     arguments:
       - '@file_system'
       - '@geofield.geophp'
+  geofile_field.mime_type_guesser:
+    class: Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser
+    tags:
+      - { name: mime_type_guesser, priority: 10 }
   geofile_field.importer:
     class: Drupal\geofile_field\Service\GeofileImporter
     arguments:

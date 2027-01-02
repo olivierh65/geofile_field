@@ -158,13 +158,13 @@ class GeoJsonImportForm extends FormBase {
     $container['file'] = [
       '#type' => 'managed_file',
       '#title' => $this->t('GeoJSON or GeoPackage file'),
-      '#description' => $this->t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg, converted to GeoJSON on the fly), up to 50 MB. Parsed in streaming mode.'),
+      '#description' => $this->t('FeatureCollection (.geojson, .json accepted) or vector GeoPackage (.gpkg, converted to GeoJSON on the fly), up to 50 MB. Parsed in streaming mode.'),
       '#upload_location' => 'public://geofile/',
       '#upload_validators' => [
-        'FileExtension' => ['extensions' => 'geojson gpkg'],
+        'FileExtension' => ['extensions' => 'geojson json gpkg'],
         'FileSizeLimit' => ['fileLimit' => 50 * 1024 * 1024],
       ],
-      '#accept' => '.geojson,.gpkg',
+      '#accept' => '.geojson,.json,.gpkg',
       // Embedded in a node form the file must not be required for regular
       // node saves: validateImport() enforces it on the import button.
       '#required' => $prefix === [],
@@ -377,6 +377,8 @@ class GeoJsonImportForm extends FormBase {
       $this->messenger()->addError($this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
       return;
     }
+    // RFC 7946: GeoJSON archives are stored as application/geo+json.
+    $this->importer->normalizeSourceFileMime($file);
     try {
       $info = $this->importer->inspect($file);
     }
@@ -2274,6 +2276,9 @@ class GeoJsonImportForm extends FormBase {
       $form_state->setErrorByName($this->errorName($form_state, 'file'), $this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
       return;
     }
+    // RFC 7946: GeoJSON archives are stored as application/geo+json
+    // (covers uploads made before the mime_type_guesser was registered).
+    $this->importer->normalizeSourceFileMime($file);
     try {
       $info = $this->importer->inspect($file);
       $form_state->set('geofile_inspect', $info);

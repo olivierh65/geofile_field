@@ -154,3 +154,49 @@ function _geofile_field_set_traces_widget(?string $fromType, string $toType, arr
     ])->save();
   }
 }
+
+
+/**
+ * Fixes the stored MIME type of existing GeoJSON / GPX source files.
+ *
+ * Before the geofile_field.mime_type_guesser was registered, .geojson and
+ * .gpx uploads fell back to application/octet-stream, and .json GeoJSON
+ * files kept the generic application/json mapping. Both break inline
+ * serving/downloads. This hook realigns the file_managed.filemime column:
+ * .geojson => application/geo+json (RFC 7946), .gpx => application/gpx+xml,
+ * and .json => application/geo+json only for files living in the
+ * geofile source directory (public://geofile/).
+ */
+function geofile_field_update_10006(): string {
+  $storage = \Drupal::entityTypeManager()->getStorage('file');
+  $fids = $storage->getQuery()
+    ->accessCheck(TRUE)
+    ->execute();
+  $changed = 0;
+  foreach ($fids as $fid) {
+    $file = $storage->load($fid);
+    if (!$file instanceof \Drupal\file\Entity\File) {
+      continue;
+    }
+    $extension = strtolower(pathinfo($file->getFilename(), PATHINFO_EXTENSION));
+    $target = NULL;
+    if ($extension === 'geojson') {
+      $target = \Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser::GEOJSON_MIME;
+    }
+    elseif ($extension === 'gpx') {
+      $target = \Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser::GPX_MIME;
+    }
+    elseif ($extension === 'json') {
+      $uri = (string) $file->getFileUri();
+      if (str_contains($uri, 'geofile/')) {
+        $target = \Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser::GEOJSON_MIME;
+      }
+    }
+    if ($target !== NULL && $file->getMimeType() !== $target) {
+      $file->setFileMimeType($target);
+      $file->save();
+      $changed++;
+    }
+  }
+  return (string) t('Aligned the MIME type of @n GeoJSON/GPX file(s).', ['@n' => $changed]);
+}

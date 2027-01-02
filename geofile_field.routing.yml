@@ -119,3 +119,29 @@ geofile_field.trace_source:
   requirements:
     _permission: 'download geofile source'
     trace: '\d+'
+
+geofile_field.dashboard:
+  path: '/admin/content/geofile'
+  defaults:
+    _controller: '\Drupal\geofile_field\Controller\GeofileDashboardController::overview'
+    _title: 'Geofile'
+  requirements:
+    _permission: 'view geofile traces,add geofile traces,delete geofile traces'
+
+geofile_field.file_rename:
+  path: '/admin/content/geofile-files/{file}/rename'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeofileFileRenameForm'
+    _title: 'Rename source file display name'
+  requirements:
+    _permission: 'add geofile traces'
+    file: '\d+'
+
+geofile_field.file_delete_unused:
+  path: '/admin/content/geofile-files/{file}/delete-unused'
+  defaults:
+    _form: '\Drupal\geofile_field\Form\GeofileDeleteUnusedFileConfirm'
+    _title: 'Delete unused source file'
+  requirements:
+    _permission: 'delete geofile traces'
+    file: '\d+'

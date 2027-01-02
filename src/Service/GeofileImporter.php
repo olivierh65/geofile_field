@@ -14,6 +14,7 @@ use Drupal\geofile_field\Crs\GeofileProjection;
 use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\GeoJsonStreamReader;
 use Drupal\geofile_field\Gpkg\GpkgToGeoJson;
+use Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser;
 use Drupal\geofield\GeoPHP\GeoPHPInterface;
 use Drupal\node\NodeInterface;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
@@ -44,8 +45,12 @@ class GeofileImporter {
 
   /**
    * Allowed source file extensions.
+   *
+   * ".json" is accepted for GeoJSON files carrying the generic extension
+   * (they always live in SOURCE_DIRECTORY, enforced by
+   * isAllowedSourceFile(), and stream through the same GeoJSON reader).
    */
-  public const SOURCE_EXTENSIONS = ['geojson', 'gpkg'];
+  public const SOURCE_EXTENSIONS = ['geojson', 'gpkg', 'json'];
 
   /**
    * Attribute keys reserved for internal metadata (never imported as-is).
@@ -94,6 +99,34 @@ class GeofileImporter {
     }
     $extension = strtolower(pathinfo($uri, PATHINFO_EXTENSION));
     return in_array($extension, self::SOURCE_EXTENSIONS, TRUE);
+  }
+
+  /**
+   * Fixes the stored MIME type of an allowed Geofile source file.
+   *
+   * GeoJSON files must be stored as "application/geo+json" (RFC 7946),
+   * whether they carry the .geojson or the generic .json extension. Files
+   * uploaded before the geofile_field.mime_type_guesser was registered
+   * (or through flows bypassing the guesser) hold
+   * "application/octet-stream", which browsers refuse to open inline.
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   A source file already validated by isAllowedSourceFile().
+   *
+   * @return bool
+   *   TRUE when the MIME type was wrong and has been corrected.
+   */
+  public function normalizeSourceFileMime(File $file): bool {
+    $extension = strtolower(pathinfo($file->getFilename(), PATHINFO_EXTENSION));
+    $target = in_array($extension, ['geojson', 'json'], TRUE)
+      ? GeofileMimeTypeGuesser::GEOJSON_MIME
+      : NULL;
+    if ($target === NULL || $file->getMimeType() === $target) {
+      return FALSE;
+    }
+    $file->setFileMimeType($target);
+    $file->save();
+    return TRUE;
   }
 
   /**
