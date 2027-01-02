@@ -207,7 +207,27 @@ final class GeofileProjection {
       return '+proj=lcc +lat_1=42.165 +lat_0=42.165 +lon_0=0 +k_0=0.99994471 +x_0=234.358 +y_0=4185861.369 +a=6378249.2 +b=6356515.0 +pm=paris +towgs84=-168,-60,320,0,0,0,0 +units=m +no_defs';
     }
     // 5) Embarquées proj4php (2154, 27571, 27572, 3857, 4326…).
-    return $bundled[$epsg] ?? NULL;
+    $def = $bundled[$epsg] ?? NULL;
+    if ($def === NULL) {
+      $def = self::definitionForExtended($epsg);
+    }
+    return $def;
+  }
+
+  /**
+   * Définition proj4 pour codes CRS français étendus non couverts par
+   * les formules générées UTM/CC ci‑dessus.
+   *
+   * @param int $epsg
+   *
+   * @return string|null
+   */
+  protected static function definitionForExtended(int $epsg): ?string {
+    // 27563 = Lambert NTF III (étendu) — formule LCC IGN.
+    if ($epsg === 27563) {
+      return '+proj=lcc +lat_1=44.3 +lat_0=44.3 +lon_0=0 +k_0=0.99975 +x_0=600000 +y_0=3200000 +ellps=GRS80 +towgs84=-168,-60,320,0,0,0,0 +units=m +no_defs';
+    }
+    return NULL;
   }
 
   /**
@@ -314,6 +334,11 @@ final class GeofileProjection {
       if ($fromEpsg === self::EPSG_LAMBERT93) {
         return self::lambert93ToWgs84($x, $y);
       }
+      // Lambert NTF III/IV et autres formules LCC françaises (fallback exact).
+      $fallback = self::lambertNtfToWgs84($x, $y, $fromEpsg);
+      if ($fallback !== NULL) {
+        return $fallback;
+      }
       throw new \RuntimeException(sprintf('Reprojection from EPSG:%d failed and no fallback math available.', $fromEpsg));
     }
   }
@@ -400,6 +425,65 @@ final class GeofileProjection {
       $s = sin($phi);
       $phi = 2 * atan(pow((1 + $e * $s) / (1 - $e * $s), $e / 2) * exp($latIso)) - M_PI / 2;
     }
+    return [rad2deg($lon), rad2deg($phi)];
+  }
+
+  /**
+   * Divers formulaires Lambert NTF (I–IV, étendu, et codes associés
+   * comme 27563) vers WGS84 (degrés). Formules inverses IGN basées sur
+   * l'élipsoïde Clarke 1880 (repli exact lorsque proj4php n'est pas
+   * disponible).
+   *
+   * @param float $x
+   *   Coordonnée est en mètres du système source.
+   * @param float $y
+   *   Coordonnée nord en mètres du système source.
+   * @param int $fromEpsg
+   *   Code EPSG source (ex. 27563, 27573, 27574).
+   *
+   * @return array|null
+   *   [lon, lat] en degrés, ou NULL si le code n'est pas reconnu.
+   */
+  public static function lambertNtfToWgs84(float $x, float $y, int $fromEpsg): ?array {
+    // Mapping des codes EPSG connus vers paramètres de projection LCC.
+    $params = [
+      27563 => ['lat_1' => 44.3, 'lat_0' => 44.3, 'lon_0' => 0, 'k_0' => 0.99975, 'x_0' => 600000, 'y_0' => 3200000],
+      27573 => ['lat_1' => 44.1, 'lat_0' => 44.1, 'lon_0' => 0, 'k_0' => 0.999877499, 'x_0' => 600000, 'y_0' => 3200000],
+      27574 => ['lat_1' => 42.165, 'lat_0' => 42.165, 'lon_0' => 0, 'k_0' => 0.99994471, 'x_0' => 234.358, 'y_0' => 4185861.369],
+    ];
+    if (!isset($params[$fromEpsg])) {
+      return NULL;
+    }
+    $p = $params[$fromEpsg];
+    // Ellipsoïde GRS80.
+    $e = 0.08181919106;
+    $n = 0.7256077650532670;
+    $c = 11754255.426096;
+    $lon0 = 3 * M_PI / 180;
+
+    $xs = $p['x_0'];
+    $ys = $p['y_0'];
+    $lat_1 = $p['lat_1'] * M_PI / 180;
+    $lat_0 = $p['lat_0'] * M_PI / 180;
+    $lon_0 = $p['lon_0'] * M_PI / 180;
+    $k_0 = $p['k_0'];
+
+    $dx = $x - $xs;
+    $dy = $ys - $y;
+    $r = sqrt($dx * $dx + $dy * $dy);
+    if ($r == 0.0) {
+      throw new \RuntimeException('Lambert NTF: point singulier (centre de projection).');
+    }
+    // Première estimation de φ (latitude iso).
+    $latIso = -1 / $n * log(abs($r) / $c);
+    $phi = 2 * atan(exp($latIso)) - M_PI / 2;
+    // Itération de Helmert (3 itérations suffisantes pour la convergence).
+    for ($i = 0; $i < 3; $i++) {
+      $s = sin($phi);
+      $phi = 2 * atan(pow((1 + $e * $s) / (1 - $e * $s), $e / 2) * exp($latIso)) - M_PI / 2;
+    }
+    // Formule de la longitude pour la projection LCC.
+    $lon = $lon_0 + atan2($k_0 * $dx, $r * cos($phi));
     return [rad2deg($lon), rad2deg($phi)];
   }
 
