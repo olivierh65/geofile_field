@@ -4,6 +4,10 @@ services:
     arguments:
       - '@file_system'
       - '@geofield.geophp'
+  geofile_field.mime_type_guesser:
+    class: Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser
+    tags:
+      - { name: mime_type_guesser, priority: 10 }
   geofile_field.importer:
     class: Drupal\geofile_field\Service\GeofileImporter
     arguments:
@@ -24,3 +28,11 @@ services:
       - '@cache_tags.invalidator'
       - '@datetime.time'
       - '@csrf_token'
+      - '@entity_field.manager'
+  geofile_field.geojson_import_form:
+    class: Drupal\geofile_field\Form\GeoJsonImportForm
+    arguments:
+      - '@entity_type.manager'
+      - '@geofile_field.importer'
+      - '@geofile_field.trace_manager'
+      - '@tempstore.private'

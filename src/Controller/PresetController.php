@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Drupal\geofile_field\Controller;
 
+use Drupal\Component\Utility\Html;
 use Drupal\Core\Controller\ControllerBase;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Url;
@@ -72,7 +73,7 @@ class PresetController extends ControllerBase {
       $rows[] = [
         'name' => [
           'data' => [
-            '#markup' => '<strong>' . $preset->label() . '</strong><br><small>' . $id . '</small>',
+            '#markup' => '<strong>' . Html::escape((string) $preset->label()) . '</strong><br><small>' . Html::escape((string) $id) . '</small>',
           ],
         ],
         'filter' => $this->describeGroups((array) ($options['filter_groups'] ?? [])),

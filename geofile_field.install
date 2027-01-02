@@ -93,7 +93,31 @@ function geofile_field_update_10002(): string {
 }
 
 /**
- * Sets the field_geofile_traces widget on the map node form.
+ * Grants the new geofile admin permission to roles that had the legacy one.
+ *
+ * Geofile entities used to declare admin_permission "administer leaflet edit"
+ * (a leaflet_edit permission). They now use geofile_field's own
+ * "administer geofile traces" permission, so preserve existing grants.
+ */
+function geofile_field_update_10005(): string {
+  $role_storage = \Drupal::entityTypeManager()->getStorage('user_role');
+  $granted = 0;
+  foreach ($role_storage->loadMultiple() as $role) {
+    if ($role->hasPermission('administer leaflet edit') && !$role->hasPermission('administer geofile traces')) {
+      $role->grantPermission('administer geofile traces');
+      $role->save();
+      $granted++;
+    }
+  }
+  return (string) t('Granted "administer geofile traces" to @n role(s) previously holding "administer leaflet edit".', ['@n' => $granted]);
+}
+
+/**
+ * Sets the field_geofile_traces widget on every node form carrying the field.
+ *
+ * Bundle-agnostic: targets every node bundle whose field_geofile_traces
+ * component exists on its default form display (leaflet_map_editor,
+ * maplibre_map, ...), never a hardcoded bundle.
  *
  * @param string|null $fromType
  *   Only replace this widget type (NULL = replace anything different from
@@ -104,24 +128,97 @@ function geofile_field_update_10002(): string {
  *   Default widget settings (existing settings are kept when present).
  */
 function _geofile_field_set_traces_widget(?string $fromType, string $toType, array $defaults = []): void {
-  $display = \Drupal::entityTypeManager()
-    ->getStorage('entity_form_display')
-    ->load('node.leaflet_map_editor.default');
-  if (!$display) {
+  $bundles = \Drupal::service('geofile_field.trace_manager')->nodeBundlesWithTraces();
+  if ($bundles === []) {
     return;
   }
-  $component = $display->getComponent('field_geofile_traces');
-  if (!$component) {
-    return;
+  $display_storage = \Drupal::entityTypeManager()->getStorage('entity_form_display');
+  foreach ($bundles as $bundle) {
+    $display = $display_storage->load('node.' . $bundle . '.default');
+    if (!$display) {
+      continue;
+    }
+    $component = $display->getComponent('field_geofile_traces');
+    if (!$component) {
+      continue;
+    }
+    $current = $component['type'] ?? '';
+    if ($current === $toType || ($fromType !== NULL && $current !== $fromType)) {
+      continue;
+    }
+    $display->setComponent('field_geofile_traces', [
+      'type' => $toType,
+      'weight' => $component['weight'] ?? 122,
+      'region' => $component['region'] ?? 'content',
+      'settings' => ($component['settings'] ?? []) + $defaults,
+    ])->save();
   }
-  $current = $component['type'] ?? '';
-  if ($current === $toType || ($fromType !== NULL && $current !== $fromType)) {
-    return;
+}
+
+
+/**
+ * Fixes the stored MIME type of existing GeoJSON / GPX source files.
+ *
+ * Before the geofile_field.mime_type_guesser was registered, .geojson and
+ * .gpx uploads fell back to application/octet-stream, and .json GeoJSON
+ * files kept the generic application/json mapping. Both break inline
+ * serving/downloads. This hook realigns the file_managed.filemime column:
+ * .geojson => application/geo+json (RFC 7946), .gpx => application/gpx+xml,
+ * and .json => application/geo+json only for files living in the
+ * geofile source directory (public://geofile/).
+ */
+function geofile_field_update_10006(): string {
+  $storage = \Drupal::entityTypeManager()->getStorage('file');
+  $fids = $storage->getQuery()
+    ->accessCheck(TRUE)
+    ->execute();
+  $changed = 0;
+  foreach ($fids as $fid) {
+    $file = $storage->load($fid);
+    if (!$file instanceof \Drupal\file\Entity\File) {
+      continue;
+    }
+    $extension = strtolower(pathinfo($file->getFilename(), PATHINFO_EXTENSION));
+    $target = NULL;
+    if ($extension === 'geojson') {
+      $target = \Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser::GEOJSON_MIME;
+    }
+    elseif ($extension === 'gpx') {
+      $target = \Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser::GPX_MIME;
+    }
+    elseif ($extension === 'json') {
+      $uri = (string) $file->getFileUri();
+      if (str_contains($uri, 'geofile/')) {
+        $target = \Drupal\geofile_field\MimeType\GeofileMimeTypeGuesser::GEOJSON_MIME;
+      }
+    }
+    if ($target !== NULL && $file->getMimeType() !== $target) {
+      $file->setFileMimeType($target);
+      $file->save();
+      $changed++;
+    }
   }
-  $display->setComponent('field_geofile_traces', [
-    'type' => $toType,
-    'weight' => $component['weight'] ?? 122,
-    'region' => $component['region'] ?? 'content',
-    'settings' => ($component['settings'] ?? []) + $defaults,
-  ])->save();
+  return (string) t('Aligned the MIME type of @n GeoJSON/GPX file(s).', ['@n' => $changed]);
+}
+
+/**
+ * Installs the geofile_file_links field storage definition.
+ *
+ * The geofile_file_reference field type carries per-link columns
+ * (style_id, display_name). This hook installs its storage schema and
+ * clears entity caches so the bundle instances imported with the module
+ * (config/optional) become active.
+ */
+function geofile_field_update_10007(): string {
+  $manager = \Drupal::entityDefinitionUpdateManager();
+  $definitions = \Drupal::service('entity_field.manager')
+    ->getFieldStorageDefinitions('node');
+  if (isset($definitions['field_geofile_file_links'])) {
+    $storage_def = $definitions['field_geofile_file_links'];
+    if (!$manager->getFieldStorageDefinition('field_geofile_file_links', 'node')) {
+      $manager->installFieldStorageDefinition('field_geofile_file_links', 'node', 'geofile_field', $storage_def);
+    }
+  }
+  \Drupal::service('cache_tags.invalidator')->invalidateTags(['entity_field_info']);
+  return (string) t('Installed field_geofile_file_links field storage definition.');
 }

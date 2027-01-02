@@ -19,3 +19,7 @@ view geofile traces:
 'browse geofile catalog':
   title: 'Browse Geofile catalog'
   description: 'List all traces across maps (phase 2). Refused by default.'
+'administer geofile traces':
+  title: 'Administer Geofile traces'
+  description: 'Administer geofile trace and style group entities.'
+  restrict access: true

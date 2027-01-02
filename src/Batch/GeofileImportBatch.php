@@ -17,8 +17,6 @@ class GeofileImportBatch {
    *
    * @param int $fid
    *   Source archive file ID.
-   * @param int|null $nid
-   *   Map node ID, or NULL (library import, no attachment).
    * @param string $kind
    *   Trace kind.
    * @param int $offset
@@ -28,7 +26,7 @@ class GeofileImportBatch {
    * @param array $context
    *   Batch context (sandbox + results).
    */
-  public static function process(int $fid, ?int $nid, string $kind, int $offset, int $limit, ?string $crs, array $options, array &$context): void {
+  public static function process(int $fid, string $kind, int $offset, int $limit, ?string $crs, array $options, array &$context): void {
     if (!isset($context['results']['imported'])) {
       $context['results']['imported'] = 0;
       $context['results']['skipped'] = 0;
@@ -36,7 +34,7 @@ class GeofileImportBatch {
     }
     /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
     $importer = \Drupal::service('geofile_field.importer');
-    $outcome = $importer->importChunk($fid, $nid, $kind, $offset, $limit, [], $crs, $options);
+    $outcome = $importer->importChunk($fid, $kind, $offset, $limit, [], $crs, $options);
     $context['results']['imported'] += $outcome['imported'];
     $context['results']['skipped'] += $outcome['skipped'];
     $context['results']['trace_ids'] = array_merge($context['results']['trace_ids'], $outcome['trace_ids']);
@@ -58,14 +56,12 @@ class GeofileImportBatch {
    *
    * @param int $fid
    *   Source archive file ID.
-   * @param int|null $nid
-   *   Map node ID to attach the created traces to, or NULL (library only).
    * @param string $kind
    *   Trace kind (typically editable trace).
    * @param array $context
    *   Batch context.
    */
-  public static function processLayered(int $fid, ?int $nid, string $kind, ?string $crs, array $options, array &$context): void {
+  public static function processLayered(int $fid, string $kind, ?string $crs, array $options, array &$context): void {
     if (!isset($context['results']['imported'])) {
       $context['results']['imported'] = 0;
       $context['results']['skipped'] = 0;
@@ -74,6 +70,9 @@ class GeofileImportBatch {
     /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
     $importer = \Drupal::service('geofile_field.importer');
     $file = \Drupal::entityTypeManager()->getStorage('file')->load($fid);
+    if (!$file instanceof \Drupal\file\Entity\File || !$importer::isAllowedSourceFile($file)) {
+      throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
+    }
     $outcome = $importer->importLayered($file, $kind, [], $crs, $options);
     $context['results']['imported'] = count($outcome['trace_ids']);
     $context['results']['skipped'] = $outcome['skipped'];
@@ -81,35 +80,47 @@ class GeofileImportBatch {
     $context['results']['merged'] = $outcome['merged'];
     $context['results']['layers'] = $outcome['layers'];
     $context['results']['single'] = $outcome['single'] ?? 0;
-    if ($nid !== NULL) {
-      $node = \Drupal::entityTypeManager()->getStorage('node')->load($nid);
-      if ($node instanceof \Drupal\node\NodeInterface && $node->hasField('field_geofile_traces')) {
-        foreach ($outcome['trace_ids'] as $tid) {
-          $node->get('field_geofile_traces')->appendItem(['target_id' => $tid]);
-        }
-        $node->setNewRevision(TRUE);
-        $node->setRevisionLogMessage(t('Attached @n layered trace(s).', ['@n' => count($outcome['trace_ids'])]));
-        $node->save();
-      }
-    }
     $context['message'] = t('Grouped @n points into @l layer trace(s), @s single line/polygon trace(s).', ['@n' => $outcome['merged'], '@l' => $outcome['layers'], '@s' => $outcome['single'] ?? 0]);
   }
 
   /**
-   * Final operation: reports the import outcome.
+   * Final operation: attaches traces once and reports the import outcome.
+   *
+   * Attachment happens here (not per chunk) so the target node gets a
+   * single new revision, with traces deduplicated and node update access
+   * re-checked before writing.
    */
   public static function finish(int $fid, ?int $nid, array &$context): void {
     $imported = $context['results']['imported'] ?? 0;
     $skipped = $context['results']['skipped'] ?? 0;
+    $attached = 0;
+    if ($nid !== NULL) {
+      $traceIds = array_values(array_unique(array_map('intval', (array) ($context['results']['trace_ids'] ?? []))));
+      if ($traceIds !== []) {
+        try {
+          /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
+          $importer = \Drupal::service('geofile_field.importer');
+          $attached = $importer->attachTracesToNode($nid, $traceIds);
+        }
+        catch (\Exception $e) {
+          \Drupal::messenger()->addError(t('Traces were imported but could not be attached to the map: @msg', ['@msg' => $e->getMessage()]));
+          \Drupal::logger('geofile_field')->error('Attachment to nid=@nid failed: @msg', [
+            '@nid' => $nid,
+            '@msg' => $e->getMessage(),
+          ]);
+        }
+      }
+    }
     \Drupal::messenger()->addStatus(t('Import complete: @i traces created, @s skipped (no usable geometry).', [
       '@i' => $imported,
       '@s' => $skipped,
     ]));
-    \Drupal::logger('geofile_field')->notice('GeoJSON import fid=@fid nid=@nid: @i imported, @s skipped.', [
+    \Drupal::logger('geofile_field')->notice('GeoJSON import fid=@fid nid=@nid: @i imported, @s skipped, @a attached.', [
       '@fid' => $fid,
       '@nid' => $nid ?? 'none',
       '@i' => $imported,
       '@s' => $skipped,
+      '@a' => $attached,
     ]);
   }
 
@@ -121,14 +132,12 @@ class GeofileImportBatch {
    *
    * @param int $fid
    *   Source archive file ID.
-   * @param int|null $nid
-   *   Map node ID to attach the merged trace to, or NULL (library only).
    * @param string $kind
    *   Trace kind (typically background).
    * @param array $context
    *   Batch context.
    */
-  public static function processMerged(int $fid, ?int $nid, string $kind, ?string $crs, array $options, array &$context): void {
+  public static function processMerged(int $fid, string $kind, ?string $crs, array $options, array &$context): void {
     if (!isset($context['results']['imported'])) {
       $context['results']['imported'] = 0;
       $context['results']['skipped'] = 0;
@@ -137,20 +146,14 @@ class GeofileImportBatch {
     /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
     $importer = \Drupal::service('geofile_field.importer');
     $file = \Drupal::entityTypeManager()->getStorage('file')->load($fid);
+    if (!$file instanceof \Drupal\file\Entity\File || !$importer::isAllowedSourceFile($file)) {
+      throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
+    }
     $outcome = $importer->importMerged($file, $kind, ['color' => 'red', 'weight' => 5], NULL, $crs, $options);
     $context['results']['imported'] = 1;
     $context['results']['skipped'] = $outcome['skipped'];
     $context['results']['trace_ids'] = [$outcome['trace_id']];
     $context['results']['merged'] = $outcome['merged'];
-    if ($nid !== NULL) {
-      $node = \Drupal::entityTypeManager()->getStorage('node')->load($nid);
-      if ($node instanceof \Drupal\node\NodeInterface && $node->hasField('field_geofile_traces')) {
-        $node->get('field_geofile_traces')->appendItem(['target_id' => $outcome['trace_id']]);
-        $node->setNewRevision(TRUE);
-        $node->setRevisionLogMessage(t('Attached merged trace @tid.', ['@tid' => $outcome['trace_id']]));
-        $node->save();
-      }
-    }
     $context['message'] = t('Merged @n lines into 1 trace.', ['@n' => $outcome['merged']]);
   }
 

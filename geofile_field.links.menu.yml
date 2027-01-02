@@ -1,24 +1,31 @@
+geofile_field.dashboard:
+  title: 'Geofile'
+  description: 'Main admin page aggregating geofile operations: import, source files, trace control, import rules presets.'
+  parent: system.admin_content
+  route_name: geofile_field.dashboard
+  weight: 50
+
 geofile_field.import:
   title: 'Import GeoJSON traces'
   description: 'Import a GeoJSON FeatureCollection into Geofile trace entities.'
-  parent: system.admin_content
+  parent: geofile_field.dashboard
   route_name: geofile_field.import
-  weight: 50
+  weight: 51
 geofile_field.files_admin:
   title: 'Geofile source files'
   description: 'Manage GeoJSON source files and their traces (delete traces only, or file + traces).'
-  parent: system.admin_content
+  parent: geofile_field.dashboard
   route_name: geofile_field.files_admin
-  weight: 51
+  weight: 52
 geofile_field.traces_admin:
   title: 'Geofile traces (contrôle)'
   description: 'Visualiser les informations des traces : options, géométrie, attributs, style, aperçu.'
-  parent: system.admin_content
+  parent: geofile_field.dashboard
   route_name: geofile_field.traces_admin
-  weight: 52
+  weight: 53
 geofile_field.presets:
   title: 'Geofile rules presets'
   description: 'Lister et contrôler les jeux de règles d’import enregistrés (filtre, styles, labels).'
-  parent: system.admin_content
+  parent: geofile_field.dashboard
   route_name: geofile_field.presets
-  weight: 53
+  weight: 54

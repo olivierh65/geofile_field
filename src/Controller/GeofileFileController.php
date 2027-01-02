@@ -72,6 +72,7 @@ class GeofileFileController extends ControllerBase {
     }
     /** @var \Drupal\file\Entity\File[] $files */
     $files = $this->entityTypeManagerService->getStorage('file')->loadMultiple($fids);
+    $can_rename = $this->currentUserService->hasPermission('add geofile traces');
     $rows = [];
     foreach ($files as $fid => $file) {
       $traces = $this->countByKind((int) $fid, GeofileTrace::KIND_TRACE);
@@ -82,6 +83,12 @@ class GeofileFileController extends ControllerBase {
         'title' => $this->t('Détail (@n)', ['@n' => $traces + $background]),
         'url' => Url::fromRoute('geofile_field.file_detail', ['file' => $fid]),
       ];
+      if ($can_rename) {
+        $operations['rename'] = [
+          'title' => $this->t('Renommer l’affichage'),
+          'url' => Url::fromRoute('geofile_field.file_rename', ['file' => $fid]),
+        ];
+      }
       if ($traces + $background > 0) {
         $operations['inspect'] = [
           'title' => $this->t('Contrôler les traces (@n)', ['@n' => $traces + $background]),
@@ -92,12 +99,18 @@ class GeofileFileController extends ControllerBase {
           'url' => Url::fromRoute('geofile_field.file_delete_traces', ['file' => $fid]),
         ];
       }
+      else {
+        $operations['delete_unused'] = [
+          'title' => $this->t('Delete unused file'),
+          'url' => Url::fromRoute('geofile_field.file_delete_unused', ['file' => $fid]),
+        ];
+      }
       $operations['delete_file'] = [
         'title' => $this->t('Delete file + traces'),
         'url' => Url::fromRoute('geofile_field.file_delete', ['file' => $fid]),
       ];
       $rows[] = [
-        'file' => $file->getFilename(),
+        'file' => ['data' => $this->renderFileCell($file)],
         'size' => \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.2.0', fn() => \Drupal\Core\StringTranslation\ByteSizeMarkup::create((int) $file->getSize()), fn() => format_size((int) $file->getSize())),
         'changed' => \Drupal::service('date.formatter')->format((int) $file->getChangedTime(), 'short'),
         'crs' => $crs,
@@ -140,7 +153,7 @@ class GeofileFileController extends ControllerBase {
       throw new AccessDeniedHttpException();
     }
     $file_entity = $this->entityTypeManagerService->getStorage('file')->load($file);
-    if (!$file_entity instanceof File) {
+    if (!$file_entity instanceof File || !GeofileImporter::isAllowedSourceFile($file_entity)) {
       throw new NotFoundHttpException();
     }
     $fid = (int) $file_entity->id();
@@ -169,7 +182,7 @@ class GeofileFileController extends ControllerBase {
       '#type' => 'table',
       '#caption' => $this->t('Fichier : @name', ['@name' => $file_entity->getFilename()]),
       '#rows' => [
-        [$this->t('Nom'), $file_entity->getFilename()],
+        [$this->t('Nom'), $this->customDisplayName($file_entity)],
         [$this->t('Taille'), \Drupal\Component\Utility\DeprecationHelper::backwardsCompatibleCall(\Drupal::VERSION, '10.2.0', fn() => \Drupal\Core\StringTranslation\ByteSizeMarkup::create((int) $file_entity->getSize()), fn() => format_size((int) $file_entity->getSize()))],
         [$this->t('URI'), (string) $file_entity->getFileUri()],
         [$this->t('Modifié'), \Drupal::service('date.formatter')->format((int) $file_entity->getChangedTime(), 'short')],
@@ -178,6 +191,31 @@ class GeofileFileController extends ControllerBase {
         [$this->t('Fonds (Canvas)'), $background_total],
       ],
     ];
+
+    // File-level operations: rename display name (add permission) and
+    // delete-unused (delete permission).
+    $can_rename = $this->currentUserService->hasPermission('add geofile traces');
+    $file_ops = [];
+    if ($can_rename) {
+      $file_ops['rename'] = [
+        'title' => $this->t('Renommer l’affichage'),
+        'url' => Url::fromRoute('geofile_field.file_rename', ['file' => $fid]),
+      ];
+    }
+    if ($can_delete) {
+      $file_ops['delete_unused'] = [
+        'title' => $this->t('Delete unused file'),
+        'url' => Url::fromRoute('geofile_field.file_delete_unused', ['file' => $fid]),
+      ];
+    }
+    if ($file_ops !== []) {
+      $build['file_operations'] = [
+        'data' => [
+          '#type' => 'operations',
+          '#links' => $file_ops,
+        ],
+      ];
+    }
     if ($needs_reproject && $this->currentUserService->hasPermission('edit geofile traces')) {
       $build['reproject'] = [
         '#type' => 'link',
@@ -297,6 +335,16 @@ class GeofileFileController extends ControllerBase {
   }
 
   /**
+   * Display name of a source file: the custom label (keyvalue
+   * geofile_field.source_labels) or the actual filename.
+   */
+  protected function customDisplayName(File $file): string {
+    $labels = \Drupal::keyValue('geofile_field.source_labels')->getAll();
+    $custom = $labels[(string) $file->id()] ?? '';
+    return $custom !== '' ? $custom : $file->getFilename();
+  }
+
+  /**
    * Counts the traces of one file for one kind.
    */
   protected function countByKind(int $fid, string $kind): int {
@@ -306,6 +354,34 @@ class GeofileFileController extends ControllerBase {
       ->condition('kind', $kind)
       ->count()
       ->execute();
+  }
+
+  /**
+   * Render cell for the file column: custom display name (strong) with
+   * the actual filename (small) when they differ; plain filename
+   * otherwise.
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   Source file entity.
+   *
+   * @return array
+   *   Render array for the table cell.
+   */
+  protected function renderFileCell(File $file): array {
+    $labels = \Drupal::keyValue('geofile_field.source_labels')->getAll();
+    $custom = $labels[(string) $file->id()] ?? '';
+    $filename = $file->getFilename();
+    if ($custom === '' || $custom === $filename) {
+      return ['#plain_text' => $filename];
+    }
+    return [
+      'label' => [
+        '#markup' => '<strong>' . htmlspecialchars($custom, ENT_QUOTES) . '</strong>',
+      ],
+      'name' => [
+        '#markup' => '<br><small>' . htmlspecialchars($filename, ENT_QUOTES) . '</small>',
+      ],
+    ];
   }
 
   /**

@@ -37,7 +37,7 @@ use Drupal\Core\Field\BaseFieldDefinition;
  *   base_table = "geofile_trace",
  *   revision_table = "geofile_trace_revision",
  *   translatable = FALSE,
- *   admin_permission = "administer leaflet edit",
+ *   admin_permission = "administer geofile traces",
  *   entity_keys = {
  *     "id" = "id",
  *     "uuid" = "uuid",
