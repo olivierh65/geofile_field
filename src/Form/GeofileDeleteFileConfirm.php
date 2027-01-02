@@ -87,7 +87,7 @@ class GeofileDeleteFileConfirm extends ConfirmFormBase {
    */
   public function buildForm(array $form, FormStateInterface $form_state, $file = 0) {
     $entity = $this->entityTypeManager->getStorage('file')->load((int) $file);
-    if (!$entity instanceof File) {
+    if (!$entity instanceof File || !GeofileImporter::isAllowedSourceFile($entity)) {
       throw new NotFoundHttpException();
     }
     $this->file = $entity;

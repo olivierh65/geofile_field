@@ -12,6 +12,7 @@ use Drupal\Core\Entity\EntityFieldManagerInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileExists;
 use Drupal\Core\File\FileSystemInterface;
+use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
 use Drupal\file\Entity\File;
@@ -134,6 +135,9 @@ class TraceManager {
     if (!is_string($geojson) || $geojson === '') {
       throw new \InvalidArgumentException('Missing GeoJSON payload.');
     }
+    if (strlen($geojson) > 2097152) {
+      throw new \InvalidArgumentException('Trace payload too large (max 2 MB).');
+    }
     try {
       $decoded = json_decode($geojson, TRUE, 512, JSON_THROW_ON_ERROR);
     }
@@ -171,7 +175,7 @@ class TraceManager {
         throw new \InvalidArgumentException('Bad file id format.');
       }
       $sourceFile = $this->entityTypeManagerService->getStorage('file')->load((int) $fid);
-      if (!$sourceFile instanceof File) {
+      if (!$sourceFile instanceof File || !GeofileImporter::isAllowedSourceFile($sourceFile)) {
         throw new \InvalidArgumentException('Source file not found.');
       }
     }
@@ -705,7 +709,7 @@ class TraceManager {
       throw new NotFoundHttpException();
     }
     $file = $entity->get('source_file')->entity;
-    if (!$file) {
+    if (!$file || !GeofileImporter::isAllowedSourceFile($file)) {
       throw new NotFoundHttpException('No source file archived for this trace.');
     }
     $uri = $file->getFileUri();
@@ -839,36 +843,45 @@ class TraceManager {
     $description = (string) ($trace->get('description')->value ?? '');
     $traceDate = $trace->get('trace_date')->value;
     $status = (string) ($trace->get('status')->value ?? '');
+    // Internal metadata always wins over imported properties so a crafted
+    // GeoJSON cannot spoof _trace_id, _editable, _source_fid, etc.
+    $internal = [
+      '_trace_id' => (int) $trace->id(),
+      '_revision_id' => (int) $trace->getRevisionId(),
+      '_label' => $trace->label(),
+      '_kind' => $trace->get('kind')->value,
+      '_crs' => $trace->get('crs')->value ?? 'EPSG:4326',
+      '_geom_type' => $trace->get('geom_type')->value,
+      '_style_group' => $styleGroupId ? (int) $styleGroupId : NULL,
+      '_source' => $sourceName,
+      '_source_fid' => $sourceFid,
+      '_description' => $description,
+      '_trace_date' => $traceDate !== NULL && $traceDate !== '' ? (int) $traceDate : NULL,
+      '_status' => $status,
+      // Rendu dual : trace éditable => SVG, fond non éditable => Canvas.
+      '_editable' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND,
+      '_renderer' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND ? 'svg' : 'canvas',
+    ];
     return [
       'type' => 'Feature',
       'id' => (int) $trace->id(),
       'geometry' => $geojson,
-      'properties' => $attrs + [
-        '_trace_id' => (int) $trace->id(),
-        '_revision_id' => (int) $trace->getRevisionId(),
-        '_label' => $trace->label(),
-        '_kind' => $trace->get('kind')->value,
-        '_crs' => $trace->get('crs')->value ?? 'EPSG:4326',
-        '_geom_type' => $trace->get('geom_type')->value,
-        '_style_group' => $styleGroupId ? (int) $styleGroupId : NULL,
-        '_source' => $sourceName,
-        '_source_fid' => $sourceFid,
-        '_description' => $description,
-        '_trace_date' => $traceDate !== NULL && $traceDate !== '' ? (int) $traceDate : NULL,
-        '_status' => $status,
-        // Rendu dual : trace éditable => SVG, fond non éditable => Canvas.
-        '_editable' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND,
-        '_renderer' => $trace->get('kind')->value !== GeofileTrace::KIND_BACKGROUND ? 'svg' : 'canvas',
-      ],
+      'properties' => $internal + $attrs,
       'style' => $style,
     ];
   }
 
   /**
    * Checks whether the user may view a trace via attached nodes.
+   *
+   * @param \Drupal\geofile_field\Entity\GeofileTrace $trace
+   *   Trace entity.
+   * @param \Drupal\Core\Session\AccountInterface|null $account
+   *   Account to check (defaults to the current user).
    */
-  public function canViewTrace(GeofileTrace $trace): bool {
-    if ($this->currentUserService->hasPermission('view geofile traces')) {
+  public function canViewTrace(GeofileTrace $trace, ?AccountInterface $account = NULL): bool {
+    $viewer = $account ?? $this->currentUserService;
+    if ($viewer->hasPermission('view geofile traces')) {
       return TRUE;
     }
     // Fallback: view access on at least one attached map node.
@@ -877,16 +890,21 @@ class TraceManager {
       return FALSE;
     }
     $nids = $this->entityTypeManagerService->getStorage('node')->getQuery()
-      ->accessCheck(TRUE)
+      ->accessCheck(FALSE)
       ->condition('type', $bundles, 'IN')
       ->condition('field_geofile_traces', $trace->id())
-      ->range(0, 1)
       ->execute();
     if (empty($nids)) {
       return FALSE;
     }
-    $node = $this->entityTypeManagerService->getStorage('node')->load(reset($nids));
-    return $node instanceof NodeInterface && $node->access('view', $this->currentUserService);
+    $storage = $this->entityTypeManagerService->getStorage('node');
+    foreach ($nids as $nid) {
+      $node = $storage->load($nid);
+      if ($node instanceof NodeInterface && $node->access('view', $viewer)) {
+        return TRUE;
+      }
+    }
+    return FALSE;
   }
 
   /**

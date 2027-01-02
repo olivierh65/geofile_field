@@ -140,7 +140,7 @@ class GeofileFileController extends ControllerBase {
       throw new AccessDeniedHttpException();
     }
     $file_entity = $this->entityTypeManagerService->getStorage('file')->load($file);
-    if (!$file_entity instanceof File) {
+    if (!$file_entity instanceof File || !GeofileImporter::isAllowedSourceFile($file_entity)) {
       throw new NotFoundHttpException();
     }
     $fid = (int) $file_entity->id();

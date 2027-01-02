@@ -221,6 +221,10 @@ class GeoJsonImportForm extends FormBase {
       $this->messenger()->addError($this->t('Uploaded file not found.'));
       return;
     }
+    if (!GeofileImporter::isAllowedSourceFile($file)) {
+      $this->messenger()->addError($this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
+      return;
+    }
     try {
       $info = $this->importer->inspect($file);
     }
@@ -2082,6 +2086,9 @@ class GeoJsonImportForm extends FormBase {
         || !in_array($node->bundle(), $this->traceManager->nodeBundlesWithTraces(), TRUE)) {
         $form_state->setErrorByName('node', $this->t('The selected node cannot hold geofile traces.'));
       }
+      elseif (!$node->access('update')) {
+        $form_state->setErrorByName('node', $this->t('You are not allowed to attach traces to the selected map.'));
+      }
     }
     $fid = $this->inputFid($form_state);
     if (!$fid) {
@@ -2091,6 +2098,10 @@ class GeoJsonImportForm extends FormBase {
     $file = $this->entityTypeManager->getStorage('file')->load((int) $fid);
     if (!$file instanceof File) {
       $form_state->setErrorByName('file', $this->t('Uploaded file not found.'));
+      return;
+    }
+    if (!GeofileImporter::isAllowedSourceFile($file)) {
+      $form_state->setErrorByName('file', $this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
       return;
     }
     try {
@@ -2139,11 +2150,25 @@ class GeoJsonImportForm extends FormBase {
     $kind = (string) $form_state->getValue('kind');
     $info = $form_state->get('geofile_inspect') ?? ['count' => 0, 'types' => []];
 
-    $file = $this->entityTypeManager->getStorage('file')->load($fid);
-    if ($file instanceof File) {
-      $file->setPermanent();
-      $file->save();
+    if ($nid !== NULL) {
+      $target = $this->entityTypeManager->getStorage('node')->load($nid);
+      if (!$target instanceof NodeInterface
+        || !$target->hasField('field_geofile_traces')
+        || !$target->access('update')) {
+        $this->messenger()->addError($this->t('The selected map cannot receive traces.'));
+        $form_state->setRedirect('geofile_field.import');
+        return;
+      }
     }
+
+    $file = $this->entityTypeManager->getStorage('file')->load($fid);
+    if (!$file instanceof File || !GeofileImporter::isAllowedSourceFile($file)) {
+      $this->messenger()->addError($this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
+      $form_state->setRedirect('geofile_field.import');
+      return;
+    }
+    $file->setPermanent();
+    $file->save();
 
     $total = (int) ($info['count'] ?? 0);
     $crs = (string) ($info['crs'] ?? 'EPSG:4326');
@@ -2160,7 +2185,7 @@ class GeoJsonImportForm extends FormBase {
       // feature count. Non-line geometries are reported as skipped.
       $batch->addOperation(
         [\Drupal\geofile_field\Batch\GeofileImportBatch::class, 'processMerged'],
-        [$fid, $nid, $kind, $crs, $options]
+        [$fid, $kind, $crs, $options]
       );
     }
     elseif ($kind === static::KIND_LAYERED) {
@@ -2169,7 +2194,7 @@ class GeoJsonImportForm extends FormBase {
       // traces whatever the geometry.
       $batch->addOperation(
         [\Drupal\geofile_field\Batch\GeofileImportBatch::class, 'processLayered'],
-        [$fid, $nid, GeofileTrace::KIND_TRACE, $crs, $options]
+        [$fid, GeofileTrace::KIND_TRACE, $crs, $options]
       );
     }
     else {
@@ -2177,7 +2202,7 @@ class GeoJsonImportForm extends FormBase {
       while ($offset < $total) {
         $batch->addOperation(
           [\Drupal\geofile_field\Batch\GeofileImportBatch::class, 'process'],
-          [$fid, $nid, $kind, $offset, GeofileImporter::BATCH_CHUNK, $crs, $options]
+          [$fid, $kind, $offset, GeofileImporter::BATCH_CHUNK, $crs, $options]
         );
         $offset += GeofileImporter::BATCH_CHUNK;
       }

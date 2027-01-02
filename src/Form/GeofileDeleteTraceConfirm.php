@@ -92,7 +92,7 @@ class GeofileDeleteTraceConfirm extends ConfirmFormBase {
   public function buildForm(array $form, FormStateInterface $form_state, $file = 0, $trace = 0) {
     $file_entity = $this->entityTypeManager->getStorage('file')->load((int) $file);
     $trace_entity = $this->entityTypeManager->getStorage('geofile_trace')->load((int) $trace);
-    if (!$file_entity instanceof File || !$trace_entity instanceof GeofileTrace) {
+    if (!$file_entity instanceof File || !$trace_entity instanceof GeofileTrace || !GeofileImporter::isAllowedSourceFile($file_entity)) {
       throw new NotFoundHttpException();
     }
     // Garde-fou : la trace doit appartenir au fichier affiché.

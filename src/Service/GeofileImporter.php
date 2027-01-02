@@ -16,6 +16,7 @@ use Drupal\geofile_field\GeoJsonStreamReader;
 use Drupal\geofile_field\Gpkg\GpkgToGeoJson;
 use Drupal\geofield\GeoPHP\GeoPHPInterface;
 use Drupal\node\NodeInterface;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 
 /**
  * Imports GeoJSON / GeoPackage files into Geofile trace entities.
@@ -35,6 +36,75 @@ class GeofileImporter {
    * Maximum features created per batch operation.
    */
   public const BATCH_CHUNK = 50;
+
+  /**
+   * Archive directory where Geofile source files must live.
+   */
+  public const SOURCE_DIRECTORY = 'public://geofile/';
+
+  /**
+   * Allowed source file extensions.
+   */
+  public const SOURCE_EXTENSIONS = ['geojson', 'gpkg'];
+
+  /**
+   * Attribute keys reserved for internal metadata (never imported as-is).
+   *
+   * Prevents imported GeoJSON properties from spoofing the internal
+   * markers consumed by the map front-ends (trace id, editability,
+   * grouped-part arrays...).
+   */
+  public const RESERVED_ATTR_KEYS = [
+    '_trace_id',
+    '_revision_id',
+    '_label',
+    '_kind',
+    '_crs',
+    '_geom_type',
+    '_style_group',
+    '_source',
+    '_source_fid',
+    '_description',
+    '_trace_date',
+    '_status',
+    '_editable',
+    '_renderer',
+    '_merged_count',
+    '_merged_from',
+    '_layer',
+    '_part_labels',
+    '_part_attrs',
+    '_part_palette',
+    '_part_styles',
+  ];
+
+  /**
+   * Whether a file is an allowed Geofile source archive.
+   *
+   * Restricted to public://geofile/ with a supported extension so
+   * admin routes, imports and downloads never accept arbitrary file IDs.
+   */
+  public static function isAllowedSourceFile(mixed $file): bool {
+    if (!$file instanceof File) {
+      return FALSE;
+    }
+    $uri = (string) $file->getFileUri();
+    if (!str_starts_with($uri, self::SOURCE_DIRECTORY)) {
+      return FALSE;
+    }
+    $extension = strtolower(pathinfo($uri, PATHINFO_EXTENSION));
+    return in_array($extension, self::SOURCE_EXTENSIONS, TRUE);
+  }
+
+  /**
+   * Removes reserved internal metadata keys from imported properties.
+   */
+  protected function stripReservedAttrs(array $props): array {
+    foreach (self::RESERVED_ATTR_KEYS as $key) {
+      unset($props[$key]);
+    }
+    return $props;
+  }
 
   public function __construct(
     protected EntityTypeManagerInterface $entityTypeManager,
@@ -852,6 +922,9 @@ class GeofileImporter {
    *   declares an unsupported CRS.
    */
   public function importAll(File $file, string $kind, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
+    if (!self::isAllowedSourceFile($file)) {
+      throw new \RuntimeException('Source file is not a valid GeoJSON/GeoPackage archive.');
+    }
     $info = $this->inspect($file);
     $total = (int) ($info['count'] ?? 0);
     if ($total > self::SYNC_IMPORT_MAX) {
@@ -900,9 +973,6 @@ class GeofileImporter {
    *
    * @param int $fid
    *   Source file entity ID (archive, kept permanent).
-   * @param int|null $nid
-   *   Map node ID the created traces are attached to, or NULL to import
-   *   into the shared trace library without attaching to any map.
    * @param string $kind
    *   GeofileTrace::KIND_TRACE or KIND_BACKGROUND.
    * @param int $offset
@@ -917,22 +987,17 @@ class GeofileImporter {
    *   Import options (see normalizeImportOptions()).
    *
    * @return array{imported: int, skipped: int, trace_ids: int[], done: bool}
-   *   Import outcome; done=TRUE when the stream is exhausted.
+   *   Import outcome; done=TRUE when the stream is exhausted. Traces are
+   *   not attached here: the batch finish step attaches the collected
+   *   IDs once (one node revision instead of one per chunk).
    */
-  public function importChunk(int $fid, ?int $nid, string $kind, int $offset, int $limit, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
+  public function importChunk(int $fid, string $kind, int $offset, int $limit, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
     $file = $this->entityTypeManager->getStorage('file')->load($fid);
-    if (!$file instanceof File) {
+    if (!$file instanceof File || !self::isAllowedSourceFile($file)) {
       throw new \RuntimeException(sprintf('Source file %d not found.', $fid));
     }
     $fromEpsg = $this->resolveEpsg($crs, $file);
     $options = self::normalizeImportOptions($options);
-    $node = NULL;
-    if ($nid !== NULL) {
-      $node = $this->entityTypeManager->getStorage('node')->load($nid);
-      if (!$node instanceof NodeInterface) {
-        throw new \RuntimeException(sprintf('Map node %d not found.', $nid));
-      }
-    }
 
     $handle = GeoJsonStreamReader::open($this->readableUri($file));
     $imported = 0;
@@ -966,10 +1031,6 @@ class GeofileImporter {
       fclose($handle);
     }
 
-    if ($traceIds !== [] && $node instanceof NodeInterface) {
-      $this->attachTraces($node, $traceIds);
-    }
-
     return [
       'imported' => $imported,
       'skipped' => $skipped,
@@ -1000,7 +1061,7 @@ class GeofileImporter {
     $out = [];
     foreach ($props as $key => $value) {
       $key = (string) $key;
-      if ($key === '' || $key === '_gpkg_layer') {
+      if ($key === '' || $key === '_gpkg_layer' || in_array($key, self::RESERVED_ATTR_KEYS, TRUE)) {
         continue;
       }
       if ($value === NULL || is_scalar($value)) {
@@ -1061,6 +1122,9 @@ class GeofileImporter {
    *   unsupported CRS.
    */
   public function importMerged(File $file, string $kind, array $styleDefaults = [], ?string $label = NULL, ?string $crs = NULL, array $options = []): array {
+    if (!self::isAllowedSourceFile($file)) {
+      throw new \RuntimeException('Source file is not a valid GeoJSON/GeoPackage archive.');
+    }
     $fromEpsg = $this->resolveEpsg($crs, $file);
     $options = self::normalizeImportOptions($options);
     if ($options['default_style'] !== []) {
@@ -1250,6 +1314,9 @@ class GeofileImporter {
    *   If the file holds no usable geometry or declares an unsupported CRS.
    */
   public function importLayered(File $file, string $kind, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
+    if (!self::isAllowedSourceFile($file)) {
+      throw new \RuntimeException('Source file is not a valid GeoJSON/GeoPackage archive.');
+    }
     $fromEpsg = $this->resolveEpsg($crs, $file);
     $options = self::normalizeImportOptions($options);
     if ($options['default_style'] !== []) {
@@ -1957,7 +2024,7 @@ class GeofileImporter {
       'bbox_miny' => $bbox['miny'],
       'bbox_maxx' => $bbox['maxx'],
       'bbox_maxy' => $bbox['maxy'],
-      'attrs' => json_encode($props, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+      'attrs' => json_encode($this->stripReservedAttrs($props), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'style' => json_encode($style, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
       'source_file' => $file->id(),
       'source_format' => GpkgToGeoJson::sourceFormat($file),
@@ -1968,21 +2035,55 @@ class GeofileImporter {
   }
 
   /**
-   * Attaches created traces to the map node reference field.
+   * Attaches imported traces to a map node (idempotent, one revision).
    *
-   * Appends target IDs without touching existing deltas (the field is
-   * never rewritten wholesale, preserving stable references).
+   * Validates node access and trace existence, skips IDs already
+   * referenced by the node, and appends the remaining ones in a single
+   * node revision.
+   *
+   * @return int
+   *   Number of traces actually appended.
+   *
+   * @throws \Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException
+   *   If the current user cannot update the target node.
+   * @throws \RuntimeException
+   *   If the node does not exist or cannot hold geofile traces.
    */
-  protected function attachTraces(NodeInterface $node, array $traceIds): void {
-    if (!$node->hasField('field_geofile_traces')) {
-      return;
+  public function attachTracesToNode(int $nid, array $traceIds): int {
+    $traceIds = array_values(array_unique(array_filter(
+      array_map('intval', $traceIds),
+      static fn(int $id): bool => $id > 0
+    )));
+    if ($traceIds === []) {
+      return 0;
     }
+    $node = $this->entityTypeManager->getStorage('node')->load($nid);
+    if (!$node instanceof NodeInterface || !$node->hasField('field_geofile_traces')) {
+      throw new \RuntimeException(sprintf('Map node %d cannot hold geofile traces.', $nid));
+    }
+    if (!$node->access('update', \Drupal::currentUser())) {
+      throw new AccessDeniedHttpException('Not allowed to attach traces to this map.');
+    }
+    $existing = [];
+    foreach ($node->get('field_geofile_traces') as $item) {
+      $existing[(int) $item->target_id] = TRUE;
+    }
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    $added = 0;
     foreach ($traceIds as $tid) {
+      if (isset($existing[$tid]) || !$storage->load($tid)) {
+        continue;
+      }
       $node->get('field_geofile_traces')->appendItem(['target_id' => $tid]);
+      $existing[$tid] = TRUE;
+      $added++;
     }
-    $node->setNewRevision(TRUE);
-    $node->setRevisionLogMessage($this->t('Attached @n imported trace(s).', ['@n' => count($traceIds)]));
-    $node->save();
+    if ($added > 0) {
+      $node->setNewRevision(TRUE);
+      $node->setRevisionLogMessage($this->t('Attached @n imported trace(s).', ['@n' => $added]));
+      $node->save();
+    }
+    return $added;
   }
 
   /**
