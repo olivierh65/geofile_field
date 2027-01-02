@@ -13,6 +13,7 @@ use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\StringTranslation\TranslatableMarkup;
 use Drupal\file\Entity\File;
 use Drupal\geofile_field\Service\GeofileImporter;
+use Drupal\geofile_styles\Entity\GeofileStyle;
 use Drupal\Component\Utility\Html;
 use Drupal\Component\Utility\NestedArray;
 use Symfony\Component\DependencyInjection\ContainerInterface;
@@ -47,6 +48,22 @@ class GeofileTracesByFileWidget extends WidgetBase {
    * treats as empty alongside #empty_value ''.
    */
   private const NO_SOURCE_VALUE = 'no-source';
+
+  /**
+   * Custom display names per source file, read from the node's
+   * field_geofile_file_links deltas (target_id => display_name).
+   *
+   * @var array<string, string>
+   */
+  private array $customLabels = [];
+
+  /**
+   * Custom style IDs per source file, read from the node's
+   * field_geofile_file_links deltas (target_id => style_id).
+   *
+   * @var array<string, string>
+   */
+  private array $customStyles = [];
 
   public function __construct(
     $plugin_id,
@@ -135,6 +152,36 @@ class GeofileTracesByFileWidget extends WidgetBase {
     $fieldName = $this->fieldDefinition->getName();
     $wrapperId = Html::getId('geofile-traces-' . $fieldName);
 
+    // Read custom display names and styles from the node's
+    // field_geofile_file_links deltas (target_id => display_name / style_id).
+    // Fallback to the legacy keyvalue store for display_name is handled
+    // inside fileLabels().
+    $this->customLabels = [];
+    $this->customStyles = [];
+    $node = $items->getEntity();
+    if ($node && $node->hasField('field_geofile_file_links')) {
+      foreach ($node->get('field_geofile_file_links')->getValue() as $link) {
+        $fid = (int) ($link['target_id'] ?? 0);
+        if ($fid > 0) {
+          if (isset($link['display_name'])) {
+            $this->customLabels[(string) $fid] = (string) $link['display_name'];
+          }
+          if (isset($link['style_id'])) {
+            $this->customStyles[(string) $fid] = (string) $link['style_id'];
+          }
+        }
+      }
+    }
+
+    // Available geofile styles for the per-file style picker.
+    $styles = [];
+    if ($this->entityTypeManager->hasDefinition('geofile_style')) {
+      $styleEntities = $this->entityTypeManager->getStorage('geofile_style')->loadMultiple();
+      foreach ($styleEntities as $styleEntity) {
+        $styles[(string) $styleEntity->id()] = (string) $styleEntity->label();
+      }
+    }
+
     $element += [
       '#type' => 'container',
       '#tree' => TRUE,
@@ -202,6 +249,20 @@ class GeofileTracesByFileWidget extends WidgetBase {
           '#geofile_field' => $fieldName,
           '#geofile_fid' => (int) $group['fid'],
           '#geofile_filename' => (string) ($group['actual_filename'] ?? ''),
+        ];
+        // Style select for this source file.
+        $currentStyle = (string) ($this->customStyles[(string) $group['fid']] ?? '');
+        $element[$detailsKey]['style_id'] = [
+          '#type' => 'select',
+          '#title' => $this->t('Style for this source file'),
+          '#description' => $this->t('The style (geofile style) applied when rendering traces of this source file in the map.'),
+          '#options' => $styles + ['' => $this->t('- None -')],
+          '#default_value' => $currentStyle,
+          '#empty_option' => $this->t('- None -'),
+          '#empty_value' => '',
+          '#element_validate' => [[static::class, 'validateStyleId']],
+          '#geofile_field' => $fieldName,
+          '#geofile_fid' => (int) $group['fid'],
         ];
       }
       if ($group['fid'] > 0) {
@@ -304,12 +365,17 @@ class GeofileTracesByFileWidget extends WidgetBase {
    *   Labels keyed by file ID.
    */
   protected function fileLabels(): array {
-    $labels = \Drupal::keyValue('geofile_field.source_labels')->getAll();
-    return is_array($labels) ? $labels : [];
+    $keyvalue = \Drupal::keyValue('geofile_field.source_labels')->getAll();
+    $keyvalue = is_array($keyvalue) ? $keyvalue : [];
+    // Field deltas take precedence over the legacy keyvalue store.
+    return $this->customLabels + $keyvalue;
   }
 
   /**
    * Element validator: stores or clears the custom displayed name.
+   *
+   * Persists the value on the node being edited via its
+   * field_geofile_file_links deltas (target_id => display_name).
    */
   public static function validateDisplayName(array &$element, FormStateInterface $form_state, array &$complete_form): void {
     $fid = (int) ($element['#geofile_fid'] ?? 0);
@@ -318,13 +384,65 @@ class GeofileTracesByFileWidget extends WidgetBase {
     }
     $value = trim((string) ($form_state->getValue($element['#parents']) ?? ''));
     $filename = (string) ($element['#geofile_filename'] ?? '');
-    $store = \Drupal::keyValue('geofile_field.source_labels');
-    if ($value === '' || $value === $filename) {
-      $store->delete((string) $fid);
+    $node = $form_state->getFormObject()->getEntity();
+    if (!$node || !$node->hasField('field_geofile_file_links')) {
+      return;
     }
-    else {
-      $store->set((string) $fid, $value);
+    $links = $node->get('field_geofile_file_links')->getValue();
+    $newLinks = [];
+    $found = FALSE;
+    foreach ($links as $link) {
+      if ((int) ($link['target_id'] ?? 0) === $fid) {
+        $found = TRUE;
+        if ($value !== '' && $value !== $filename) {
+          $link['display_name'] = $value;
+          $newLinks[] = $link;
+        }
+        // else: the reference is removed.
+      }
+      else {
+        $newLinks[] = $link;
+      }
     }
+    if (!$found && $value !== '' && $value !== $filename) {
+      $newLinks[] = ['target_id' => $fid, 'display_name' => $value, 'style_id' => NULL];
+    }
+    $node->set('field_geofile_file_links', array_values($newLinks));
+  }
+
+  /**
+   * Element validator: stores or clears the style for a source file.
+   *
+   * Persists the value on the node being edited via its
+   * field_geofile_file_links deltas (target_id => style_id).
+   */
+  public static function validateStyleId(array &$element, FormStateInterface $form_state, array &$complete_form): void {
+    $fid = (int) ($element['#geofile_fid'] ?? 0);
+    if ($fid <= 0) {
+      return;
+    }
+    $value = (string) ($form_state->getValue($element['#parents']) ?? '');
+    $node = $form_state->getFormObject()->getEntity();
+    if (!$node || !$node->hasField('field_geofile_file_links')) {
+      return;
+    }
+    $links = $node->get('field_geofile_file_links')->getValue();
+    $newLinks = [];
+    $found = FALSE;
+    foreach ($links as $link) {
+      if ((int) ($link['target_id'] ?? 0) === $fid) {
+        $found = TRUE;
+        $link['style_id'] = $value === '' ? NULL : $value;
+        $newLinks[] = $link;
+      }
+      else {
+        $newLinks[] = $link;
+      }
+    }
+    if (!$found && $value !== '') {
+      $newLinks[] = ['target_id' => $fid, 'display_name' => NULL, 'style_id' => $value];
+    }
+    $node->set('field_geofile_file_links', array_values($newLinks));
   }
 
   /**
@@ -365,6 +483,18 @@ class GeofileTracesByFileWidget extends WidgetBase {
         unset($values['file_' . $fid]);
         $form_state->setValue($fieldName, $values);
       }
+    }
+    // Also delete the corresponding field_geofile_file_links delta from the node.
+    $node = $form_state->getFormObject()->getEntity();
+    if ($node && $node->hasField('field_geofile_file_links')) {
+      $links = $node->get('field_geofile_file_links')->getValue();
+      $newLinks = [];
+      foreach ($links as $link) {
+        if ((int) ($link['target_id'] ?? 0) !== $fid) {
+          $newLinks[] = $link;
+        }
+      }
+      $node->set('field_geofile_file_links', array_values($newLinks));
     }
     $form_state->setRebuild(TRUE);
   }
