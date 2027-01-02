@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Drupal\geofile_field\Form;
 
+use Drupal\Component\Utility\NestedArray;
 use Drupal\Core\Batch\BatchBuilder;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Form\FormBase;
 use Drupal\Core\Form\FormStateInterface;
+use Drupal\Core\TempStore\PrivateTempStoreFactory;
 use Drupal\Core\Url;
 use Drupal\file\Entity\File;
 use Drupal\geofile_field\Entity\GeofileRulesPreset;
@@ -65,10 +67,19 @@ class GeoJsonImportForm extends FormBase {
   */
   protected const EMPTY_OPTION_KEY = '__geofile_empty__';
 
+  /**
+   * Key path of the container holding the currently built import controls.
+   *
+   * Set by buildImportControls(); builder helpers without form state use it
+   * to compute limit_validation_errors paths.
+   */
+  protected array $currentPrefix = [];
+
   public function __construct(
     protected EntityTypeManagerInterface $entityTypeManager,
     protected GeofileImporter $importer,
     protected TraceManager $traceManager,
+    protected PrivateTempStoreFactory $tempStoreFactory,
   ) {}
 
   /**
@@ -79,6 +90,7 @@ class GeoJsonImportForm extends FormBase {
       $container->get('entity_type.manager'),
       $container->get('geofile_field.importer'),
       $container->get('geofile_field.trace_manager'),
+      $container->get('tempstore.private'),
     );
   }
 
@@ -108,55 +120,7 @@ class GeoJsonImportForm extends FormBase {
       ],
       '#required' => FALSE,
     ];
-    $form['file'] = [
-      '#type' => 'managed_file',
-      '#title' => $this->t('GeoJSON or GeoPackage file'),
-      '#description' => $this->t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg, converted to GeoJSON on the fly), up to 50 MB. Parsed in streaming mode.'),
-      '#upload_location' => 'public://geofile/',
-      '#upload_validators' => [
-        'FileExtension' => ['extensions' => 'geojson gpkg'],
-        'FileSizeLimit' => ['fileLimit' => 50 * 1024 * 1024],
-      ],
-      '#accept' => '.geojson,.gpkg',
-      '#required' => TRUE,
-    ];
-    $form['kind'] = [
-      '#type' => 'radios',
-      '#title' => $this->t('Import as'),
-      '#options' => [
-        GeofileTrace::KIND_TRACE => $this->t('Editable traces (one entity per feature)'),
-        static::KIND_LAYERED => $this->t('Editable layers (points grouped per GeoPackage table, lines/polygons kept as one trace per feature)'),
-        GeofileTrace::KIND_BACKGROUND => $this->t('Background layer (readonly, all lines merged into a single trace)'),
-      ],
-      '#default_value' => GeofileTrace::KIND_TRACE,
-      '#required' => TRUE,
-    ];
-    $form['analyze'] = [
-      '#type' => 'submit',
-      '#value' => $this->t('Analyser les attributs du fichier'),
-      '#submit' => ['::analyzeAttributes'],
-      '#ajax' => [
-        'callback' => '::refreshConfig',
-        'wrapper' => 'geofile-attr-config',
-      ],
-      '#limit_validation_errors' => [['file']],
-      '#weight' => 50,
-    ];
-
-    $form['config_wrapper'] = [
-      '#type' => 'container',
-      // Arbre conservé : sans #tree, les dizaines de champs color/weight
-      // des lignes de style s'écraseraient en une seule valeur aplatie.
-      '#tree' => TRUE,
-      '#prefix' => '<div id="geofile-attr-config">',
-      '#suffix' => '</div>',
-      '#weight' => 60,
-    ];
-
-    $analysis = $this->currentAnalysis($form_state);
-    if ($analysis !== NULL) {
-      $this->buildConfigSection($form['config_wrapper'], $form_state, $analysis);
-    }
+    $this->buildImportControls($form, $form_state);
 
     $form['actions']['submit'] = [
       '#type' => 'submit',
@@ -168,20 +132,208 @@ class GeoJsonImportForm extends FormBase {
   }
 
   /**
+   * Builds the reusable import controls (file, kind, analysis, config).
+   *
+   * Shared by the admin import form (prefix []) and the inline node form
+   * import section (prefix ['geofile_import']): same three import modes,
+   * same attribute analysis and style/label/filter/preset configuration.
+   *
+   * @param array $form
+   *   The parent form (or section) to append controls to.
+   * @param \Drupal\Core\Form\FormStateInterface $form_state
+   *   The form state.
+   * @param array $prefix
+   *   Key path of the container holding the controls ([] = top level).
+   */
+  public function buildImportControls(array &$form, FormStateInterface $form_state, array $prefix = []): void {
+    $form_state->set('geofile_import_prefix', $prefix);
+    $this->currentPrefix = $prefix;
+    $container = &$form;
+    foreach ($prefix as $key) {
+      if (!isset($container[$key]) || !is_array($container[$key])) {
+        $container[$key] = [];
+      }
+      $container = &$container[$key];
+    }
+    $container['file'] = [
+      '#type' => 'managed_file',
+      '#title' => $this->t('GeoJSON or GeoPackage file'),
+      '#description' => $this->t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg, converted to GeoJSON on the fly), up to 50 MB. Parsed in streaming mode.'),
+      '#upload_location' => 'public://geofile/',
+      '#upload_validators' => [
+        'FileExtension' => ['extensions' => 'geojson gpkg'],
+        'FileSizeLimit' => ['fileLimit' => 50 * 1024 * 1024],
+      ],
+      '#accept' => '.geojson,.gpkg',
+      // Embedded in a node form the file must not be required for regular
+      // node saves: validateImport() enforces it on the import button.
+      '#required' => $prefix === [],
+    ];
+    $container['kind'] = [
+      '#type' => 'radios',
+      '#title' => $this->t('Import as'),
+      '#options' => [
+        GeofileTrace::KIND_TRACE => $this->t('Editable traces (one entity per feature)'),
+        static::KIND_LAYERED => $this->t('Editable layers (points grouped per GeoPackage table, lines/polygons kept as one trace per feature)'),
+        GeofileTrace::KIND_BACKGROUND => $this->t('Background layer (readonly, all lines merged into a single trace)'),
+      ],
+      '#default_value' => GeofileTrace::KIND_TRACE,
+      '#required' => TRUE,
+    ];
+    $container['analyze'] = [
+      '#type' => 'submit',
+      '#value' => $this->t('Analyser les attributs du fichier'),
+      '#submit' => ['::analyzeAttributes'],
+      '#ajax' => [
+        'callback' => '::refreshConfig',
+        'wrapper' => 'geofile-attr-config',
+      ],
+      '#limit_validation_errors' => [$this->valuePath($form_state, 'file')],
+      '#weight' => 50,
+    ];
+
+    $container['config_wrapper'] = [
+      '#type' => 'container',
+      // Arbre conservé : sans #tree, les dizaines de champs color/weight
+      // des lignes de style s'écraseraient en une seule valeur aplatie.
+      '#tree' => TRUE,
+      '#prefix' => '<div id="geofile-attr-config">',
+      '#suffix' => '</div>',
+      '#weight' => 60,
+    ];
+
+    $analysis = $this->currentAnalysis($form_state);
+    if ($analysis !== NULL) {
+      $this->buildConfigSection($container['config_wrapper'], $form_state, $analysis);
+    }
+    if ($prefix !== []) {
+      $this->rewriteCallbacks($container);
+    }
+  }
+
+  /**
+   * Rewrites '::method' callbacks to the inline proxy when embedded.
+   *
+   * On the admin form the callbacks resolve on the form object itself;
+   * inside the node form they must target the shared helper service.
+   */
+  protected function rewriteCallbacks(array &$element): void {
+    foreach ($element as $key => &$child) {
+      if ($key === '#submit' && is_array($child)) {
+        foreach ($child as $index => $callback) {
+          if (is_string($callback) && str_starts_with($callback, '::')) {
+            $child[$index] = [GeoJsonImportFormProxy::class, substr($callback, 2)];
+          }
+        }
+      }
+      elseif ($key === '#ajax' && is_array($child) && isset($child['callback']) && is_string($child['callback']) && str_starts_with($child['callback'], '::')) {
+        $child['callback'] = [GeoJsonImportFormProxy::class, substr($child['callback'], 2)];
+      }
+      elseif (is_array($child)) {
+        $this->rewriteCallbacks($child);
+      }
+    }
+    unset($child);
+  }
+
+  /**
+   * Returns the value path of an import field, prefix included.
+   *
+   * @param \Drupal\Core\Form\FormStateInterface $form_state
+   *   The form state (carries geofile_import_prefix).
+   * @param string|array $parts
+   *   Field key or path relative to the import section.
+   *
+   * @return array
+   *   Absolute form-state path.
+   */
+  public function valuePath(FormStateInterface $form_state, string|array $parts): array {
+    $prefix = $form_state->get('geofile_import_prefix');
+    $prefix = is_array($prefix) ? $prefix : [];
+    $parts = is_array($parts) ? $parts : [$parts];
+    return array_merge($prefix, $parts);
+  }
+
+  /**
+   * Reads a value relative to the import section.
+   */
+  protected function val(FormStateInterface $form_state, array $parts, mixed $default = NULL): mixed {
+    return $form_state->getValue($this->valuePath($form_state, $parts), $default);
+  }
+
+  /**
+   * Writes a value relative to the import section.
+   */
+  protected function setVal(FormStateInterface $form_state, array $parts, mixed $value): void {
+    $form_state->setValue($this->valuePath($form_state, $parts), $value);
+  }
+
+  /**
+   * Builds a limit_validation_errors section for the import field.
+   */
+  protected function validationSection(FormStateInterface $form_state, string $field): array {
+    return $this->valuePath($form_state, $field);
+  }
+
+  /**
+   * Validation section path of the config_wrapper in the current prefix.
+   */
+  protected function configValidationPath(): array {
+    return array_merge($this->currentPrefix, ['config_wrapper']);
+  }
+
+  /**
+   * Returns an element of the import section from a (re)built form.
+   */
+  protected function formSection(array &$form, FormStateInterface $form_state, array $parts = []): array {
+    $section = NestedArray::getValue($form, $this->valuePath($form_state, $parts));
+    return is_array($section) ? $section : [];
+  }
+
+  /**
    * Returns the stored analysis when it matches the current file.
    */
   protected function currentAnalysis(FormStateInterface $form_state): ?array {
     $analysis = $form_state->get('geofile_analysis');
-    if (!is_array($analysis) || empty($analysis['fid']) || empty($analysis['info'])) {
-      return NULL;
-    }
     $current_fid = $this->inputFid($form_state);
+    if (!is_array($analysis) || empty($analysis['fid']) || empty($analysis['info'])) {
+      // Le form state ne survit pas entre deux requêtes AJAX/soumission :
+      // l'analyse est conservée dans le private tempstore de l'utilisateur.
+      // Restauration seulement si le formulaire cible le même fichier, ou
+      // si un bouton de gestion de la config (#geofile_manage) vient de
+      // déclencher un rebuild dont le limit_validation_errors a retiré la
+      // valeur du champ fichier : sans ces garde-fous, une analyse faite
+      // ailleurs (formulaire admin, autre node) s'afficherait dès
+      // l'ouverture d'un formulaire vierge.
+      $trigger = $form_state->getTriggeringElement();
+      $manage = is_array($trigger) && !empty($trigger['#geofile_manage']);
+      if (!$manage && $current_fid <= 0) {
+        return NULL;
+      }
+      $stored = $this->tempStoreFactory->get('geofile_field.import')->get('current_analysis');
+      if (is_array($stored) && !empty($stored['fid']) && !empty($stored['info'])) {
+        $analysis = $stored;
+        $form_state->set('geofile_analysis', $analysis);
+      }
+      else {
+        return NULL;
+      }
+    }
     if ($current_fid && (int) $analysis['fid'] !== $current_fid) {
       // Nouveau fichier depuis l'analyse : résultats obsolètes.
       $form_state->set('geofile_analysis', NULL);
       return NULL;
     }
     return $analysis;
+  }
+
+  /**
+   * Stores the attribute analysis in form state and private tempstore.
+   */
+  protected function storeAnalysis(FormStateInterface $form_state, int $fid, array $info): void {
+    $analysis = ['fid' => $fid, 'info' => $info];
+    $form_state->set('geofile_analysis', $analysis);
+    $this->tempStoreFactory->get('geofile_field.import')->set('current_analysis', $analysis);
   }
 
   /**
@@ -192,7 +344,7 @@ class GeoJsonImportForm extends FormBase {
    * sous-tableau (casté à 1 !) et invalidait l'analyse stockée.
    */
   protected function inputFid(FormStateInterface $form_state): int {
-    $raw = $form_state->getValue('file');
+    $raw = $this->val($form_state, ['file']);
     if (!is_array($raw)) {
       $raw = [$raw];
     }
@@ -232,14 +384,14 @@ class GeoJsonImportForm extends FormBase {
       $this->messenger()->addError($this->t('Analyse impossible : @msg', ['@msg' => $e->getMessage()]));
       return;
     }
-    $form_state->set('geofile_analysis', ['fid' => $fid, 'info' => $info]);
+    $this->storeAnalysis($form_state, $fid, $info);
     // Purge les réglages par valeur d'une analyse précédente.
-    $form_state->setValue(['config_wrapper', 'style', 'style_values_wrap', 'style_map'], []);
-    $form_state->setValue(['config_wrapper', 'filter', 'groups'], []);
+    $this->setVal($form_state, ['config_wrapper', 'style', 'style_values_wrap', 'style_map'], []);
+    $this->setVal($form_state, ['config_wrapper', 'filter', 'groups'], []);
     // Un nouveau fichier rend le jeu sélectionné suspect : on le
     // désélectionne (l'utilisateur le réappliquera si les attributs
     // correspondent — avec avertissement sur les attributs absents).
-    $form_state->setValue(['config_wrapper', 'preset', 'preset_apply'], '');
+    $this->setVal($form_state, ['config_wrapper', 'preset', 'preset_apply'], '');
     $form_state->setRebuild();
     $this->messenger()->addStatus($this->t('@n entités, @a attributs, CRS @crs.', [
       '@n' => $info['count'],
@@ -264,7 +416,7 @@ class GeoJsonImportForm extends FormBase {
    * AJAX callback refreshing the attribute configuration.
    */
   public function refreshConfig(array &$form, FormStateInterface $form_state): array {
-    return $form['config_wrapper'];
+    return $this->formSection($form, $form_state, ['config_wrapper']);
   }
 
   /**
@@ -272,7 +424,7 @@ class GeoJsonImportForm extends FormBase {
   * de groupe ou condition, sans rechargement de page).
   */
   public function refreshFilterGroups(array &$form, FormStateInterface $form_state): array {
-    return $form['config_wrapper']['filter']['groups'];
+    return $this->formSection($form, $form_state, ['config_wrapper', 'filter', 'groups']);
   }
 
   /**
@@ -283,7 +435,7 @@ class GeoJsonImportForm extends FormBase {
   */
   public function refreshRuleGroups(array &$form, FormStateInterface $form_state): array {
     [$section, $k] = $this->triggerRuleScope($form_state);
-    return $form['config_wrapper'][$section]['rules'][$k]['filter']['groups'];
+    return $this->formSection($form, $form_state, ['config_wrapper', $section, 'rules', $k, 'filter', 'groups']);
   }
 
   /**
@@ -292,7 +444,7 @@ class GeoJsonImportForm extends FormBase {
    */
   public function refreshFilterConditionValues(array &$form, FormStateInterface $form_state): array {
     [$i, $j] = $this->triggerFilterIndexes($form_state);
-    return $form['config_wrapper']['filter']['groups'][$i]['conditions'][$j]['row']['values_wrap'];
+    return $this->formSection($form, $form_state, ['config_wrapper', 'filter', 'groups', $i, 'conditions', $j, 'row', 'values_wrap']);
   }
 
   /**
@@ -301,7 +453,7 @@ class GeoJsonImportForm extends FormBase {
   */
   public function refreshRuleConditionValues(array &$form, FormStateInterface $form_state): array {
     [$section, $k, $i, $j] = $this->triggerRuleScope($form_state);
-    return $form['config_wrapper'][$section]['rules'][$k]['filter']['groups'][$i]['conditions'][$j]['row']['values_wrap'];
+    return $this->formSection($form, $form_state, ['config_wrapper', $section, 'rules', $k, 'filter', 'groups', $i, 'conditions', $j, 'row', 'values_wrap']);
   }
 
   /**
@@ -327,7 +479,7 @@ class GeoJsonImportForm extends FormBase {
    * Valeurs courantes de config_wrapper (tableau garanti).
    */
   protected function cfgValues(FormStateInterface $form_state): array {
-    $values = $form_state->getValue('config_wrapper', []);
+    $values = $this->val($form_state, ['config_wrapper'], []);
     return is_array($values) ? $values : [];
   }
 
@@ -371,7 +523,7 @@ class GeoJsonImportForm extends FormBase {
    * Mémorise les groupes puis reconstruit (boutons de gestion du filtre).
    */
   protected function storeFilterGroups(FormStateInterface $form_state, array $groups): void {
-    $form_state->setValue(['config_wrapper', 'filter', 'groups'], $groups);
+    $this->setVal($form_state, ['config_wrapper', 'filter', 'groups'], $groups);
     $form_state->setRebuild();
   }
 
@@ -535,7 +687,7 @@ class GeoJsonImportForm extends FormBase {
   protected function storeRules(FormStateInterface $form_state, string $section, array $rules): void {
     $cfg = $this->cfgValues($form_state);
     $cfg[$section]['rules'] = $rules;
-    $form_state->setValue('config_wrapper', $cfg);
+    $this->setVal($form_state, ['config_wrapper'], $cfg);
     $form_state->setRebuild();
   }
 
@@ -694,7 +846,7 @@ class GeoJsonImportForm extends FormBase {
       // Garde les valeurs de config (style/label/filtre) pour le handler :
       // avec [] le cœur les effacerait toutes avant les submits
       // (FormValidator : seules les valeurs validées subsistent).
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => $group_callback,
@@ -706,7 +858,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $this->t('Supprimer ce groupe'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => [$remove_grp],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => $group_callback,
@@ -756,7 +908,7 @@ class GeoJsonImportForm extends FormBase {
       // Simple rafraîchissement de la zone valeur : aucune validation
       // métier (sinon chaque changement rejoue inspect() + le warning CRS
       // + les erreurs de filtre, en boucle, via le messenger).
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => $values_callback,
@@ -770,7 +922,7 @@ class GeoJsonImportForm extends FormBase {
       '#options' => GeofileImporter::filterOpLabels(),
       '#default_value' => $op,
       '#wrapper_attributes' => ['class' => ['geofile-filter-op']],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => $values_callback,
@@ -790,7 +942,7 @@ class GeoJsonImportForm extends FormBase {
       '#title' => $this->t('Supprimer cette condition'),
       '#attributes' => ['class' => ['button--small', 'geofile-filter-remove']],
       '#submit' => [$remove_submit],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => $group_callback,
@@ -885,7 +1037,7 @@ class GeoJsonImportForm extends FormBase {
    * AJAX callback: styles par valeur pour l'attribut de style choisi.
    */
   public function refreshStyleValues(array &$form, FormStateInterface $form_state): array {
-    return $form['config_wrapper']['style']['style_values_wrap'];
+    return $this->formSection($form, $form_state, ['config_wrapper', 'style', 'style_values_wrap']);
   }
 
   /**
@@ -941,7 +1093,7 @@ class GeoJsonImportForm extends FormBase {
     // Sélections déjà saisies (imbriquées sous config_wrapper via #tree :
     // section puis clé, ex. style/style_attr ; le filtre utilise
     // inputFilterGroups() vu sa structure dynamique).
-    $cfg_values = $form_state->getValue('config_wrapper', []);
+    $cfg_values = $this->cfgValues($form_state);
     if (!is_array($cfg_values)) {
       $cfg_values = [];
     }
@@ -977,7 +1129,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $this->t('Ajouter un groupe (OU)'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => ['::addFilterGroup'],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshFilterGroups',
@@ -1000,7 +1152,7 @@ class GeoJsonImportForm extends FormBase {
       '#default_value' => $sel('style', 'style_attr'),
       '#description' => $this->t('Les valeurs, leurs styles et leurs libellés s’affichent ci-dessous via callback AJAX.'),
       // Idem : rafraîchissement seul, pas de re-validation (warning CRS).
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshStyleValues',
@@ -1124,7 +1276,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $is_style ? $this->t('Ajouter une règle de style (SI… ALORS…)') : $this->t('Ajouter une règle de label (SI… ALORS…)'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => ['::addRule'],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshRulesSection',
@@ -1144,7 +1296,7 @@ class GeoJsonImportForm extends FormBase {
     if (!in_array($section, self::RULE_SECTIONS, TRUE)) {
       $section = 'style_rules';
     }
-    return $form['config_wrapper'][$section];
+    return $this->formSection($form, $form_state, ['config_wrapper', $section]);
   }
 
   /**
@@ -1184,7 +1336,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $this->t('Appliquer le jeu'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => ['::applyPreset'],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshConfig',
@@ -1205,7 +1357,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $this->t('Enregistrer le jeu'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => ['::savePreset'],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshConfig',
@@ -1219,7 +1371,7 @@ class GeoJsonImportForm extends FormBase {
         '#value' => $this->t('Supprimer le jeu sélectionné'),
         '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
         '#submit' => ['::deletePreset'],
-        '#limit_validation_errors' => [['config_wrapper']],
+        '#limit_validation_errors' => [$this->configValidationPath()],
         '#geofile_manage' => TRUE,
         '#ajax' => [
           'callback' => '::refreshConfig',
@@ -1283,7 +1435,7 @@ class GeoJsonImportForm extends FormBase {
     // Conserve la sélection du jeu (repère) et vide le champ nom.
     $cfg['preset']['preset_apply'] = $id;
     $cfg['preset']['preset_name'] = '';
-    $form_state->setValue('config_wrapper', $cfg);
+    $this->setVal($form_state, ['config_wrapper'], $cfg);
     $form_state->setRebuild();
     $unknown = $this->presetUnknownAttrs($form_state, $options);
     if ($unknown !== []) {
@@ -1492,7 +1644,7 @@ class GeoJsonImportForm extends FormBase {
     }
     $cfg['preset']['preset_apply'] = $id;
     $cfg['preset']['preset_name'] = '';
-    $form_state->setValue('config_wrapper', $cfg);
+    $this->setVal($form_state, ['config_wrapper'], $cfg);
     $form_state->setRebuild();
     $this->messenger()->addStatus($updated
       ? $this->t('Jeu « @name » mis à jour.', ['@name' => $name])
@@ -1523,7 +1675,7 @@ class GeoJsonImportForm extends FormBase {
       return;
     }
     $cfg['preset']['preset_apply'] = '';
-    $form_state->setValue('config_wrapper', $cfg);
+    $this->setVal($form_state, ['config_wrapper'], $cfg);
     $form_state->setRebuild();
     $this->messenger()->addStatus($this->t('Jeu « @name » supprimé (les réglages courants sont conservés).', ['@name' => $label]));
   }
@@ -1588,7 +1740,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $this->t('Ajouter un groupe (OU)'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => ['::addRuleGroup'],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshRuleGroups',
@@ -1636,7 +1788,7 @@ class GeoJsonImportForm extends FormBase {
       '#value' => $this->t('Supprimer cette règle'),
       '#attributes' => ['class' => ['button--small', 'geofile-compact-btn']],
       '#submit' => ['::removeRule'],
-      '#limit_validation_errors' => [['config_wrapper']],
+      '#limit_validation_errors' => [$this->configValidationPath()],
       '#geofile_manage' => TRUE,
       '#ajax' => [
         'callback' => '::refreshRulesSection',
@@ -1774,6 +1926,7 @@ class GeoJsonImportForm extends FormBase {
    */
   protected function validateFilterGroups(FormStateInterface $form_state, array $groups): void {
     $labels = GeofileImporter::filterOpLabels();
+    $error_base = $this->errorName($form_state, 'config_wrapper');
     foreach ($groups as $i => $group) {
       foreach (array_values((array) ($group['conditions'] ?? [])) as $j => $row) {
         if (!is_array($row)) {
@@ -1784,7 +1937,7 @@ class GeoJsonImportForm extends FormBase {
         if ($attr === '' || !in_array($op, GeofileImporter::FILTER_OPS, TRUE)) {
           continue;
         }
-        $base = "config_wrapper][filter][groups][$i][conditions][$j][row][values_wrap][";
+        $base = "$error_base][filter][groups][$i][conditions][$j][row][values_wrap][";
         if (in_array($op, ['in', 'not_in'], TRUE)) {
           $selected = $this->checkedOptionKeys($row['values_wrap']['values'] ?? []);
           if ($selected === []) {
@@ -1824,6 +1977,7 @@ class GeoJsonImportForm extends FormBase {
   */
   protected function validateRules(FormStateInterface $form_state, array $cfg, string $rule_section): void {
     $is_style = $rule_section === 'style_rules';
+    $error_base = $this->errorName($form_state, 'config_wrapper');
     $raw = $cfg[$rule_section]['rules'] ?? NULL;
     if (!is_array($raw)) {
       return;
@@ -1855,7 +2009,7 @@ class GeoJsonImportForm extends FormBase {
           if ($attr === '' || !in_array($op, GeofileImporter::FILTER_OPS, TRUE)) {
             continue;
           }
-          $base = "config_wrapper][$rule_section][rules][$k][filter][groups][$i][conditions][$j][row][values_wrap][";
+          $base = "$error_base][$rule_section][rules][$k][filter][groups][$i][conditions][$j][row][values_wrap][";
           if (in_array($op, ['in', 'not_in'], TRUE)) {
             $selected = $this->checkedOptionKeys($row['values_wrap']['values'] ?? []);
             if ($selected === []) {
@@ -1893,11 +2047,11 @@ class GeoJsonImportForm extends FormBase {
         $dash = (string) ($rule['then']['dash'] ?? $rule['dash'] ?? '');
         $has_style = preg_match('/^#[0-9a-fA-F]{6}$/', $color) || is_numeric($weight) || $dash !== '';
         if (!$has_style && $label === '' && $this->hasFilterInput($groups)) {
-          $form_state->setErrorByName("config_wrapper][$rule_section][rules][$k][then][color", $this->t('@tag : aucun style ni libellé — la règle ne ferait rien.', ['@tag' => $tag]));
+          $form_state->setErrorByName("$error_base][$rule_section][rules][$k][then][color", $this->t('@tag : aucun style ni libellé — la règle ne ferait rien.', ['@tag' => $tag]));
         }
       }
       elseif ($label === '' && $this->hasFilterInput($groups)) {
-        $form_state->setErrorByName("config_wrapper][$rule_section][rules][$k][then][label", $this->t('@tag : gabarit de label vide — la règle ne ferait rien.', ['@tag' => $tag]));
+        $form_state->setErrorByName("$error_base][$rule_section][rules][$k][then][label", $this->t('@tag : gabarit de label vide — la règle ne ferait rien.', ['@tag' => $tag]));
       }
     }
   }
@@ -2078,35 +2232,52 @@ class GeoJsonImportForm extends FormBase {
     if (is_array($trigger) && !empty($trigger['#geofile_manage'])) {
       return;
     }
-    $nid = (int) $form_state->getValue('node');
-    if ($nid > 0) {
-      $node = $this->entityTypeManager->getStorage('node')->load($nid);
-      if (!$node instanceof NodeInterface
-        || !$node->hasField('field_geofile_traces')
-        || !in_array($node->bundle(), $this->traceManager->nodeBundlesWithTraces(), TRUE)) {
-        $form_state->setErrorByName('node', $this->t('The selected node cannot hold geofile traces.'));
-      }
-      elseif (!$node->access('update')) {
-        $form_state->setErrorByName('node', $this->t('You are not allowed to attach traces to the selected map.'));
+    $this->validateImport($form, $form_state, TRUE);
+  }
+
+  /**
+   * Validates the shared import controls (used by admin and inline forms).
+   *
+   * @param array $form
+   *   The form.
+   * @param \Drupal\Core\Form\FormStateInterface $form_state
+   *   The form state.
+   * @param bool $validateNode
+   *   TRUE to also validate the admin form "Map" autocomplete value.
+   */
+  public function validateImport(array &$form, FormStateInterface $form_state, bool $validateNode = TRUE): void {
+    if ($validateNode) {
+      $nid = (int) $form_state->getValue('node');
+      if ($nid > 0) {
+        $node = $this->entityTypeManager->getStorage('node')->load($nid);
+        if (!$node instanceof NodeInterface
+          || !$node->hasField('field_geofile_traces')
+          || !in_array($node->bundle(), $this->traceManager->nodeBundlesWithTraces(), TRUE)) {
+          $form_state->setErrorByName('node', $this->t('The selected node cannot hold geofile traces.'));
+        }
+        elseif (!$node->access('update')) {
+          $form_state->setErrorByName('node', $this->t('You are not allowed to attach traces to the selected map.'));
+        }
       }
     }
     $fid = $this->inputFid($form_state);
     if (!$fid) {
-      $form_state->setErrorByName('file', $this->t('Please upload a file.'));
+      $form_state->setErrorByName($this->errorName($form_state, 'file'), $this->t('Please upload a file.'));
       return;
     }
     $file = $this->entityTypeManager->getStorage('file')->load((int) $fid);
     if (!$file instanceof File) {
-      $form_state->setErrorByName('file', $this->t('Uploaded file not found.'));
+      $form_state->setErrorByName($this->errorName($form_state, 'file'), $this->t('Uploaded file not found.'));
       return;
     }
     if (!GeofileImporter::isAllowedSourceFile($file)) {
-      $form_state->setErrorByName('file', $this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
+      $form_state->setErrorByName($this->errorName($form_state, 'file'), $this->t('The selected file is not a valid GeoJSON/GeoPackage upload.'));
       return;
     }
     try {
       $info = $this->importer->inspect($file);
       $form_state->set('geofile_inspect', $info);
+      $this->storeAnalysis($form_state, (int) $fid, $info);
       // CRS : refus net si non supporté (inspect() lève déjà), information
       // si reprojection vers le stockage WGS84.
       $crs = (string) ($info['crs'] ?? 'EPSG:4326');
@@ -2118,27 +2289,44 @@ class GeoJsonImportForm extends FormBase {
       }
       // Background imports merge lines only: warn early when the file
       // holds no line geometry (everything would be skipped).
-      $kind = (string) ($form_state->getValue('kind') ?? GeofileTrace::KIND_TRACE);
+      $kind = $this->getImportKind($form_state);
       if ($kind === GeofileTrace::KIND_BACKGROUND) {
         $types = $info['types'] ?? [];
         if (empty($types['LineString']) && empty($types['MultiLineString'])) {
-          $form_state->setErrorByName('kind', $this->t('Background import merges lines only, but this file holds no LineString/MultiLineString geometry.'));
+          $form_state->setErrorByName($this->errorName($form_state, 'kind'), $this->t('Background import merges lines only, but this file holds no LineString/MultiLineString geometry.'));
         }
       }
       // Filtre complexe : chaque condition typée doit être renseignée,
       // sinon elle ne matcherait jamais (ou filtrerait tout).
-      $analysis = $form_state->get('geofile_analysis');
+      $analysis = $this->currentAnalysis($form_state);
       if (is_array($analysis) && ($analysis['fid'] ?? 0) === (int) $fid) {
-        $cfg = $form_state->getValue('config_wrapper', []);
-        $cfg = is_array($cfg) ? $cfg : [];
+        $cfg = $this->cfgValues($form_state);
         $this->validateFilterGroups($form_state, $this->inputFilterGroups($cfg));
         $this->validateRules($form_state, $cfg, 'style_rules');
         $this->validateRules($form_state, $cfg, 'label_rules');
       }
     }
     catch (\Exception $e) {
-      $form_state->setErrorByName('file', $this->t('Invalid file: @msg', ['@msg' => $e->getMessage()]));
+      $form_state->setErrorByName($this->errorName($form_state, 'file'), $this->t('Invalid file: @msg', ['@msg' => $e->getMessage()]));
     }
+  }
+
+  /**
+   * Returns the selected import kind (validated against allowed values).
+   */
+  public function getImportKind(FormStateInterface $form_state): string {
+    $kind = (string) ($this->val($form_state, ['kind']) ?? GeofileTrace::KIND_TRACE);
+    if (!in_array($kind, [GeofileTrace::KIND_TRACE, static::KIND_LAYERED, GeofileTrace::KIND_BACKGROUND], TRUE)) {
+      return GeofileTrace::KIND_TRACE;
+    }
+    return $kind;
+  }
+
+  /**
+   * Returns the form-state error name for an import field.
+   */
+  public function errorName(FormStateInterface $form_state, string $field): string {
+    return implode('][', $this->valuePath($form_state, $field));
   }
 
   /**
@@ -2147,7 +2335,7 @@ class GeoJsonImportForm extends FormBase {
   public function submitForm(array &$form, FormStateInterface $form_state): void {
     $fid = $this->inputFid($form_state);
     $nid = $form_state->getValue('node') ? (int) $form_state->getValue('node') : NULL;
-    $kind = (string) $form_state->getValue('kind');
+    $kind = $this->getImportKind($form_state);
     $info = $form_state->get('geofile_inspect') ?? ['count' => 0, 'types' => []];
 
     if ($nid !== NULL) {
@@ -2246,7 +2434,7 @@ class GeoJsonImportForm extends FormBase {
   * state. Retour [] sans analyse (rien à figer).
   */
   protected function currentAnalysisImportOptions(FormStateInterface $form_state): array {
-    $analysis = $form_state->get('geofile_analysis');
+    $analysis = $this->currentAnalysis($form_state);
     $fid = is_array($analysis) ? (int) ($analysis['fid'] ?? 0) : 0;
     if ($fid <= 0) {
       return [];
@@ -2260,13 +2448,12 @@ class GeoJsonImportForm extends FormBase {
   * Only when the stored analysis matches the submitted file; otherwise
   * defaults (historic behavior, no style/label/filter).
   */
-  protected function buildImportOptions(FormStateInterface $form_state, int $fid): array {
-    $analysis = $form_state->get('geofile_analysis');
+  public function buildImportOptions(FormStateInterface $form_state, int $fid): array {
+    $analysis = $this->currentAnalysis($form_state);
     if (!is_array($analysis) || ($analysis['fid'] ?? 0) !== $fid) {
       return [];
     }
-    $cfg = $form_state->getValue('config_wrapper', []);
-    $cfg = is_array($cfg) ? $cfg : [];
+    $cfg = $this->cfgValues($form_state);
     $style_attr = (string) $this->nested($cfg, ['style', 'style_attr']);
     $styles = [];
     $rows = $this->nested($cfg, ['style', 'style_values_wrap', 'style_map'], []);

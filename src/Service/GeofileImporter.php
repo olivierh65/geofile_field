@@ -965,6 +965,61 @@ class GeofileImporter {
   }
 
   /**
+   * Synchronously imports a file using any of the three import modes.
+   *
+   * Shared entry point for the inline node form import: same modes and
+   * options as the admin import form.
+   *
+   * @param \Drupal\file\Entity\File $file
+   *   Source GeoJSON/GeoPackage file.
+   * @param string $kind
+   *   Editable trace, layered or background kind.
+   * @param array $styleDefaults
+   *   Default style (background mode uses red/weight 5 like the batch).
+   * @param string|null $crs
+   *   Canonical CRS or NULL to detect from the file.
+   * @param array $options
+   *   Import options (see normalizeImportOptions()).
+   *
+   * @return array{imported: int, skipped: int, trace_ids: int[], merged?: int, layers?: int, single?: int}
+   *   Import outcome, with at least imported/skipped/trace_ids.
+   *
+   * @throws \RuntimeException
+   *   On invalid file, unsupported CRS or feature limit overflow.
+   */
+  public function importSync(File $file, string $kind, array $styleDefaults = [], ?string $crs = NULL, array $options = []): array {
+    if (!self::isAllowedSourceFile($file)) {
+      throw new \RuntimeException('Source file is not a valid GeoJSON/GeoPackage archive.');
+    }
+    if ($kind === GeofileTrace::KIND_BACKGROUND) {
+      $outcome = $this->importMerged($file, $kind, $styleDefaults !== [] ? $styleDefaults : ['color' => 'red', 'weight' => 5], NULL, $crs, $options);
+      return [
+        'imported' => 1,
+        'skipped' => $outcome['skipped'],
+        'trace_ids' => [(int) $outcome['trace_id']],
+        'merged' => $outcome['merged'],
+      ];
+    }
+    if ($kind === \Drupal\geofile_field\Form\GeoJsonImportForm::KIND_LAYERED) {
+      $info = $this->inspect($file);
+      $total = (int) ($info['count'] ?? 0);
+      if ($total > self::SYNC_IMPORT_MAX) {
+        throw new \RuntimeException(sprintf('File holds %d features (inline limit: %d). Use the dedicated import form.', $total, self::SYNC_IMPORT_MAX));
+      }
+      $outcome = $this->importLayered($file, GeofileTrace::KIND_TRACE, $styleDefaults, $crs, $options);
+      return [
+        'imported' => count($outcome['trace_ids']),
+        'skipped' => $outcome['skipped'],
+        'trace_ids' => $outcome['trace_ids'],
+        'merged' => $outcome['merged'],
+        'layers' => $outcome['layers'],
+        'single' => $outcome['single'] ?? 0,
+      ];
+    }
+    return $this->importAll($file, $kind, $styleDefaults, $crs, $options);
+  }
+
+  /**
    * Imports a range of features from a file.
    *
    * Designed for Batch API: each call processes $limit features starting

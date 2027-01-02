@@ -9,7 +9,6 @@ use Drupal\Core\Entity\EntityFormInterface;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\Routing\RouteMatchInterface;
 use Drupal\file\Entity\File;
-use Drupal\geofile_field\Entity\GeofileTrace;
 use Drupal\geofile_field\Service\GeofileImporter;
 use Drupal\node\NodeInterface;
 
@@ -53,7 +52,7 @@ function geofile_field_library_info_alter(array &$libraries, string $extension):
  * every node form exposing field_geofile_traces, so maps can import and
  * attach traces without leaving the node form (creation or edition).
  * Skipped when the form already provides a "geofile_import" element
- * (e.g. leaflet_edit keeps its own specialized handler).
+ * (another module willing to provide its own import section).
  */
 function geofile_field_form_node_form_alter(array &$form, FormStateInterface $form_state): void {
   $form_object = $form_state->getFormObject();
@@ -72,39 +71,37 @@ function geofile_field_form_node_form_alter(array &$form, FormStateInterface $fo
     '#type' => 'details',
     '#tree' => TRUE,
     '#title' => t('Import traces (GeoJSON / GeoPackage)'),
-    '#description' => t('Select a file then click "Import and attach" (automatic upload). Traces are created right away and checked below in the trace list. Save the map to keep the attachment. Above @n traces, use the dedicated import form.', ['@n' => GeofileImporter::SYNC_IMPORT_MAX]),
+    '#description' => t('Select a file, optionally analyse its attributes, then click "Import and attach" (automatic upload). Traces are created right away and checked below in the trace list. Save the map to keep the attachment. Editable/layered imports are refused above @n features: use the dedicated import form.', ['@n' => GeofileImporter::SYNC_IMPORT_MAX]),
     '#open' => $node->isNew(),
     '#weight' => 122,
   ];
-  $form['geofile_import']['file'] = [
-    '#type' => 'managed_file',
-    '#title' => t('GeoJSON / GeoPackage file'),
-    '#description' => t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg), 50 MB max.'),
-    '#upload_location' => GeofileImporter::SOURCE_DIRECTORY,
-    '#upload_validators' => [
-      'FileExtension' => ['extensions' => 'geojson gpkg'],
-      'FileSizeLimit' => ['fileLimit' => 50 * 1024 * 1024],
-    ],
-    '#accept' => '.geojson,.gpkg',
-  ];
-  $form['geofile_import']['kind'] = [
-    '#type' => 'radios',
-    '#title' => t('Import as'),
-    '#options' => [
-      GeofileTrace::KIND_TRACE => t('Editable traces'),
-      GeofileTrace::KIND_BACKGROUND => t('Background (read-only)'),
-    ],
-    '#default_value' => GeofileTrace::KIND_TRACE,
-  ];
+  // Same import controls (3 modes, attribute analysis, styles/labels/filter)
+  // as the dedicated admin import form, through the shared service.
+  \Drupal::service('geofile_field.geojson_import_form')->buildImportControls($form, $form_state, ['geofile_import']);
   $form['geofile_import']['import'] = [
     '#type' => 'submit',
     // No explicit #name: a flat name would collide in POST with the
     // #tree children (geofile_import[file], ...).
     '#value' => t('Import and attach'),
     '#button_type' => 'secondary',
+    // Marks the validating submit handler (see below).
+    '#geofile_inline_import' => TRUE,
     '#limit_validation_errors' => [['geofile_import']],
     '#submit' => ['geofile_field_inline_import_submit'],
+    '#weight' => 100,
   ];
+  $form['#validate'][] = 'geofile_field_node_form_validate';
+}
+
+/**
+ * Validation handler for the inline import button.
+ */
+function geofile_field_node_form_validate(array &$form, FormStateInterface $form_state): void {
+  $trigger = $form_state->getTriggeringElement();
+  if (!is_array($trigger) || empty($trigger['#geofile_inline_import'])) {
+    return;
+  }
+  \Drupal::service('geofile_field.geojson_import_form')->validateImport($form, $form_state, FALSE);
 }
 
 /**
@@ -137,10 +134,8 @@ function geofile_field_inline_import_submit(array &$form, FormStateInterface $fo
     $fids = preg_split('/[\s,]+/', trim($fids), -1, PREG_SPLIT_NO_EMPTY);
   }
   $fid = (int) (is_array($fids) ? reset($fids) : $fids);
-  $kind = (string) ($values['kind'] ?? GeofileTrace::KIND_TRACE);
-  if (!in_array($kind, [GeofileTrace::KIND_TRACE, GeofileTrace::KIND_BACKGROUND], TRUE)) {
-    $kind = GeofileTrace::KIND_TRACE;
-  }
+  $import_form = \Drupal::service('geofile_field.geojson_import_form');
+  $kind = $import_form->getImportKind($form_state);
   if (!$fid && isset($form['geofile_import']['file'])) {
     // Single-click flow: the file was picked but not uploaded through the
     // managed_file "Upload" button. Process the pending upload with core
@@ -176,7 +171,8 @@ function geofile_field_inline_import_submit(array &$form, FormStateInterface $fo
   try {
     /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
     $importer = \Drupal::service('geofile_field.importer');
-    $result = $importer->importAll($file, $kind);
+    $options = $import_form->buildImportOptions($form_state, $fid);
+    $result = $importer->importSync($file, $kind, [], NULL, $options);
   }
   catch (\Exception $e) {
     $messenger->addError(t('Import failed: @msg', ['@msg' => $e->getMessage()]));

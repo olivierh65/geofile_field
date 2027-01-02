@@ -11,7 +11,6 @@ use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Field\WidgetBase;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\StringTranslation\TranslatableMarkup;
-use Drupal\Core\Url;
 use Drupal\file\Entity\File;
 use Drupal\geofile_field\Service\GeofileImporter;
 use Drupal\Component\Utility\Html;
@@ -156,7 +155,8 @@ class GeofileTracesByFileWidget extends WidgetBase {
     // The initial display is strictly limited to files of traces already
     // attached to the entity: a brand new node shows an empty list.
     $addedFids = $this->getAddedFileIds($form_state, $fieldName);
-    $grouped = $this->loadTracesGroupedByFile(array_keys($selected), $addedFids);
+    $removedFids = $this->getRemovedFileIds($form_state, $fieldName);
+    $grouped = $this->loadTracesGroupedByFile(array_keys($selected), $addedFids, $removedFids);
     if ($grouped === []) {
       $element['empty'] = [
         '#markup' => '<p>' . $this->t('No trace attached to this map yet. Add an existing source file or import a GeoJSON / GeoPackage file below.') . '</p>',
@@ -186,6 +186,38 @@ class GeofileTracesByFileWidget extends WidgetBase {
           $checkbox['#description'] = $this->traceAttributes($trace);
         }
         $element[$detailsKey]['trace_' . $tid] = $checkbox;
+      }
+      // Displayed name of the source file (does not rename the file).
+      if ($group['fid'] > 0 && empty($group['missing'])) {
+        $labels = $this->fileLabels();
+        $element[$detailsKey]['display_name'] = [
+          '#type' => 'textfield',
+          '#title' => $this->t('Displayed name of the source file'),
+          '#description' => $this->t('Leave empty to use the actual filename (@filename). Does not rename the file.', ['@filename' => $group['actual_filename'] ?? $group['filename']]),
+          '#default_value' => (string) ($labels[(string) $group['fid']] ?? ''),
+          '#placeholder' => $group['actual_filename'] ?? $group['filename'],
+          '#size' => 40,
+          '#maxlength' => 255,
+          '#element_validate' => [[static::class, 'validateDisplayName']],
+          '#geofile_field' => $fieldName,
+          '#geofile_fid' => (int) $group['fid'],
+          '#geofile_filename' => (string) ($group['actual_filename'] ?? ''),
+        ];
+      }
+      if ($group['fid'] > 0) {
+        $element[$detailsKey]['remove'] = [
+          '#type' => 'submit',
+          '#value' => $this->t('Remove reference'),
+          '#button_type' => 'secondary',
+          '#limit_validation_errors' => [],
+          '#submit' => [[static::class, 'removeFileSubmit']],
+          '#ajax' => [
+            'callback' => [static::class, 'refreshWidget'],
+            'wrapper' => $wrapperId,
+          ],
+          '#geofile_field' => $fieldName,
+          '#geofile_fid' => (int) $group['fid'],
+        ];
       }
       $element[$detailsKey]['#title'] = $this->t('@file — @selected/@total sélectionnées', [
         '@file' => $group['filename'],
@@ -234,16 +266,6 @@ class GeofileTracesByFileWidget extends WidgetBase {
         '#geofile_field' => $fieldName,
       ];
     }
-    if (\Drupal::currentUser()->hasPermission('add geofile traces')) {
-      $element['import_link'] = [
-        '#type' => 'link',
-        '#title' => $this->t('Import a GeoJSON / GeoPackage file'),
-        '#url' => Url::fromRoute('geofile_field.import'),
-        '#attributes' => ['class' => ['button', 'button--small']],
-        '#weight' => 101,
-      ];
-    }
-
     return $element;
   }
 
@@ -259,6 +281,92 @@ class GeofileTracesByFileWidget extends WidgetBase {
       return [];
     }
     return array_values(array_unique(array_map('intval', $added)));
+  }
+
+  /**
+   * Returns the source file IDs whose reference was removed in this form.
+   *
+   * @return int[]
+   *   Source file IDs temporarily excluded from the widget.
+   */
+  protected function getRemovedFileIds(FormStateInterface $form_state, string $fieldName): array {
+    $removed = $form_state->get('geofile_removed_files_' . $fieldName);
+    if (!is_array($removed)) {
+      return [];
+    }
+    return array_values(array_unique(array_map('intval', $removed)));
+  }
+
+  /**
+   * Loads custom display names of source files (fid => label).
+   *
+   * @return array<string, string>
+   *   Labels keyed by file ID.
+   */
+  protected function fileLabels(): array {
+    $labels = \Drupal::keyValue('geofile_field.source_labels')->getAll();
+    return is_array($labels) ? $labels : [];
+  }
+
+  /**
+   * Element validator: stores or clears the custom displayed name.
+   */
+  public static function validateDisplayName(array &$element, FormStateInterface $form_state, array &$complete_form): void {
+    $fid = (int) ($element['#geofile_fid'] ?? 0);
+    if ($fid <= 0) {
+      return;
+    }
+    $value = trim((string) ($form_state->getValue($element['#parents']) ?? ''));
+    $filename = (string) ($element['#geofile_filename'] ?? '');
+    $store = \Drupal::keyValue('geofile_field.source_labels');
+    if ($value === '' || $value === $filename) {
+      $store->delete((string) $fid);
+    }
+    else {
+      $store->set((string) $fid, $value);
+    }
+  }
+
+  /**
+   * Submit handler for the "Remove reference" button (AJAX rebuild).
+   *
+   * Hides the entire source file group (all its traces) from the widget;
+   * traces are detached from the map when the node is saved. The source
+   * file and its traces stay in the shared library.
+   */
+  public static function removeFileSubmit(array &$form, FormStateInterface $form_state): void {
+    $trigger = $form_state->getTriggeringElement();
+    $fieldName = $trigger['#geofile_field'] ?? NULL;
+    $fid = (int) ($trigger['#geofile_fid'] ?? 0);
+    if (!is_string($fieldName) || $fieldName === '' || $fid <= 0) {
+      return;
+    }
+    $removed = $form_state->get('geofile_removed_files_' . $fieldName);
+    $removed = is_array($removed) ? array_map('intval', $removed) : [];
+    if (!in_array($fid, $removed, TRUE)) {
+      $removed[] = $fid;
+    }
+    $form_state->set('geofile_removed_files_' . $fieldName, array_values(array_unique($removed)));
+    // A removed file is no longer "added" in this form session.
+    $added = $form_state->get('geofile_added_files_' . $fieldName);
+    if (is_array($added)) {
+      $form_state->set('geofile_added_files_' . $fieldName, array_values(array_filter(array_map('intval', $added), static fn(int $id): bool => $id !== $fid)));
+    }
+    // Drop stale submitted values for this group so its traces are not
+    // kept when the node is saved after this rebuild.
+    $input = $form_state->getUserInput();
+    if (isset($input[$fieldName]['file_' . $fid])) {
+      unset($input[$fieldName]['file_' . $fid]);
+      $form_state->setUserInput($input);
+    }
+    if ($form_state->hasValue($fieldName)) {
+      $values = $form_state->getValue($fieldName);
+      if (is_array($values)) {
+        unset($values['file_' . $fid]);
+        $form_state->setValue($fieldName, $values);
+      }
+    }
+    $form_state->setRebuild(TRUE);
   }
 
   /**
@@ -303,6 +411,11 @@ class GeofileTracesByFileWidget extends WidgetBase {
       $added[] = $fid;
     }
     $form_state->set('geofile_added_files_' . $fieldName, $added);
+    // Re-adding a previously removed file clears its removal.
+    $removed = $form_state->get('geofile_removed_files_' . $fieldName);
+    if (is_array($removed) && in_array($fid, array_map('intval', $removed), TRUE)) {
+      $form_state->set('geofile_removed_files_' . $fieldName, array_values(array_filter(array_map('intval', $removed), static fn(int $id): bool => $id !== $fid)));
+    }
     // Reset the select to its placeholder for the rebuilt form.
     if ($form_state->hasValue($fieldName)) {
       $values = $form_state->getValue($fieldName);
@@ -362,7 +475,7 @@ class GeofileTracesByFileWidget extends WidgetBase {
         if (!$file instanceof File || !GeofileImporter::isAllowedSourceFile($file)) {
           continue;
         }
-        $labels[(int) $fid] = $file->getFilename();
+        $labels[(int) $fid] = $this->resolveFilename((int) $fid, $files);
       }
       natcasesort($labels);
       foreach ($labels as $fid => $filename) {
@@ -403,6 +516,7 @@ class GeofileTracesByFileWidget extends WidgetBase {
     $this->collectChecked($values, $selected);
     // Drop the picker-only form state once the entity is submitted.
     $form_state->set('geofile_added_files_' . $this->fieldDefinition->getName(), []);
+    $form_state->set('geofile_removed_files_' . $this->fieldDefinition->getName(), []);
     $result = [];
     foreach (array_keys($selected) as $tid) {
       $result[] = ['target_id' => $tid];
@@ -445,10 +559,11 @@ class GeofileTracesByFileWidget extends WidgetBase {
    *   Groups keyed by source file ID (0 = no file), each with filename and
    *   trace entities ordered by label.
    */
-  protected function loadTracesGroupedByFile(array $selectedIds, array $addedFids = []): array {
+  protected function loadTracesGroupedByFile(array $selectedIds, array $addedFids = [], array $removedFids = []): array {
     $storage = $this->entityTypeManager->getStorage('geofile_trace');
     $selectedIds = array_values(array_unique(array_map('intval', $selectedIds)));
     $addedFids = array_values(array_unique(array_map('intval', $addedFids)));
+    $removedFids = array_values(array_unique(array_map('intval', $removedFids)));
     if ($selectedIds === [] && $addedFids === []) {
       return [];
     }
@@ -458,11 +573,18 @@ class GeofileTracesByFileWidget extends WidgetBase {
     $wantedFids = array_fill_keys($addedFids, TRUE);
     $selectedTraces = $selectedIds !== [] ? $storage->loadMultiple($selectedIds) : [];
     foreach ($selectedTraces as $trace) {
-      $wantedFids[(int) ($trace->get('source_file')->target_id ?? 0)] = TRUE;
+      $traceFid = (int) ($trace->get('source_file')->target_id ?? 0);
+      if (in_array($traceFid, $removedFids, TRUE)) {
+        continue;
+      }
+      $wantedFids[$traceFid] = TRUE;
     }
 
     $ids = array_fill_keys($selectedIds, TRUE);
     foreach (array_keys($wantedFids) as $fid) {
+      if (in_array((int) $fid, $removedFids, TRUE)) {
+        continue;
+      }
       foreach ($this->loadIdsForFile((int) $fid, $storage) as $tid) {
         $ids[(int) $tid] = TRUE;
       }
@@ -486,12 +608,16 @@ class GeofileTracesByFileWidget extends WidgetBase {
     $groups = [];
     foreach ($traces as $trace) {
       $fid = (int) ($trace->get('source_file')->target_id ?? 0);
+      if (in_array($fid, $removedFids, TRUE)) {
+        continue;
+      }
       if (!isset($groups[$fid])) {
         $file = $fileEntities[$fid] ?? NULL;
         $allowed = $file instanceof File && GeofileImporter::isAllowedSourceFile($file);
         $groups[$fid] = [
           'fid' => $fid,
           'filename' => $this->resolveFilename($fid, $fileEntities),
+          'actual_filename' => $allowed ? $file->getFilename() : '',
           'missing' => $fid > 0 && !$allowed,
           'traces' => [],
         ];
@@ -535,7 +661,9 @@ class GeofileTracesByFileWidget extends WidgetBase {
     }
     $file = $fileEntities[$fid] ?? NULL;
     if ($file instanceof File && GeofileImporter::isAllowedSourceFile($file)) {
-      return $file->getFilename();
+      $labels = $this->fileLabels();
+      $custom = trim((string) ($labels[(string) $fid] ?? ''));
+      return $custom !== '' ? $custom : $file->getFilename();
     }
     return (string) $this->t('Source file missing (#@fid)', ['@fid' => $fid]);
   }
