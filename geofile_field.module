@@ -5,7 +5,13 @@
  * Main module file for geofile_field.
  */
 
+use Drupal\Core\Entity\EntityFormInterface;
+use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\Routing\RouteMatchInterface;
+use Drupal\file\Entity\File;
+use Drupal\geofile_field\Entity\GeofileTrace;
+use Drupal\geofile_field\Service\GeofileImporter;
+use Drupal\node\NodeInterface;
 
 /**
  * Implements hook_help().
@@ -38,4 +44,183 @@ function geofile_field_library_info_alter(array &$libraries, string $extension):
       static fn(string $dependency): bool => $dependency !== 'leaflet/leaflet',
     ));
   }
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for node forms.
+ *
+ * Adds a bundle-agnostic inline GeoJSON / GeoPackage import section on
+ * every node form exposing field_geofile_traces, so maps can import and
+ * attach traces without leaving the node form (creation or edition).
+ * Skipped when the form already provides a "geofile_import" element
+ * (e.g. leaflet_edit keeps its own specialized handler).
+ */
+function geofile_field_form_node_form_alter(array &$form, FormStateInterface $form_state): void {
+  $form_object = $form_state->getFormObject();
+  if (!$form_object instanceof EntityFormInterface) {
+    return;
+  }
+  $node = $form_object->getEntity();
+  if (!$node instanceof NodeInterface
+    || !$node->hasField('field_geofile_traces')
+    || isset($form['geofile_import'])
+    || !$node->get('field_geofile_traces')->access('edit')
+    || !\Drupal::currentUser()->hasPermission('add geofile traces')) {
+    return;
+  }
+  $form['geofile_import'] = [
+    '#type' => 'details',
+    '#tree' => TRUE,
+    '#title' => t('Import traces (GeoJSON / GeoPackage)'),
+    '#description' => t('Select a file then click "Import and attach" (automatic upload). Traces are created right away and checked below in the trace list. Save the map to keep the attachment. Above @n traces, use the dedicated import form.', ['@n' => GeofileImporter::SYNC_IMPORT_MAX]),
+    '#open' => $node->isNew(),
+    '#weight' => 122,
+  ];
+  $form['geofile_import']['file'] = [
+    '#type' => 'managed_file',
+    '#title' => t('GeoJSON / GeoPackage file'),
+    '#description' => t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg), 50 MB max.'),
+    '#upload_location' => GeofileImporter::SOURCE_DIRECTORY,
+    '#upload_validators' => [
+      'FileExtension' => ['extensions' => 'geojson gpkg'],
+      'FileSizeLimit' => ['fileLimit' => 50 * 1024 * 1024],
+    ],
+    '#accept' => '.geojson,.gpkg',
+  ];
+  $form['geofile_import']['kind'] = [
+    '#type' => 'radios',
+    '#title' => t('Import as'),
+    '#options' => [
+      GeofileTrace::KIND_TRACE => t('Editable traces'),
+      GeofileTrace::KIND_BACKGROUND => t('Background (read-only)'),
+    ],
+    '#default_value' => GeofileTrace::KIND_TRACE,
+  ];
+  $form['geofile_import']['import'] = [
+    '#type' => 'submit',
+    // No explicit #name: a flat name would collide in POST with the
+    // #tree children (geofile_import[file], ...).
+    '#value' => t('Import and attach'),
+    '#button_type' => 'secondary',
+    '#limit_validation_errors' => [['geofile_import']],
+    '#submit' => ['geofile_field_inline_import_submit'],
+  ];
+}
+
+/**
+ * Submit handler for the inline "Import and attach" button.
+ *
+ * Imports the uploaded source file synchronously (refused beyond
+ * GeofileImporter::SYNC_IMPORT_MAX features), marks the archive
+ * permanent, and appends the new trace IDs to the node's
+ * field_geofile_traces (rebuild only: the editor still has to save).
+ *
+ * @param array $form
+ *   The node form.
+ * @param \Drupal\Core\Form\FormStateInterface $form_state
+ *   The form state.
+ */
+function geofile_field_inline_import_submit(array &$form, FormStateInterface $form_state): void {
+  $node = $form_state->getFormObject()->getEntity();
+  if (!$node instanceof NodeInterface
+    || !$node->hasField('field_geofile_traces')
+    || !$node->get('field_geofile_traces')->access('edit')) {
+    return;
+  }
+  $messenger = \Drupal::messenger();
+  $values = $form_state->getValue('geofile_import') ?? [];
+  $fids = $values['file'] ?? [];
+  if (is_array($fids) && array_key_exists('fids', $fids)) {
+    $fids = $fids['fids'];
+  }
+  if (is_string($fids)) {
+    $fids = preg_split('/[\s,]+/', trim($fids), -1, PREG_SPLIT_NO_EMPTY);
+  }
+  $fid = (int) (is_array($fids) ? reset($fids) : $fids);
+  $kind = (string) ($values['kind'] ?? GeofileTrace::KIND_TRACE);
+  if (!in_array($kind, [GeofileTrace::KIND_TRACE, GeofileTrace::KIND_BACKGROUND], TRUE)) {
+    $kind = GeofileTrace::KIND_TRACE;
+  }
+  if (!$fid && isset($form['geofile_import']['file'])) {
+    // Single-click flow: the file was picked but not uploaded through the
+    // managed_file "Upload" button. Process the pending upload with core
+    // validators preserved by #limit_validation_errors.
+    $uploaded = file_managed_file_save_upload($form['geofile_import']['file'], $form_state);
+    if (is_array($uploaded) && $uploaded !== []) {
+      $file = reset($uploaded);
+      if ($file instanceof File) {
+        $fid = (int) $file->id();
+      }
+    }
+  }
+  if (!$fid) {
+    $bag = \Drupal::request()->files->get('files', []);
+    if (empty($bag['geofile_import_file'])) {
+      $messenger->addWarning(t('Select a GeoJSON or GeoPackage file to import.'));
+    }
+    $form_state->setRebuild();
+    return;
+  }
+  $already = $form_state->get('geofile_field_inline_imported_fids') ?? [];
+  if (in_array($fid, $already, TRUE)) {
+    $messenger->addWarning(t('This file has already been imported in this session.'));
+    $form_state->setRebuild();
+    return;
+  }
+  $file = \Drupal::entityTypeManager()->getStorage('file')->load($fid);
+  if (!$file instanceof File || !GeofileImporter::isAllowedSourceFile($file)) {
+    $messenger->addError(t('Uploaded file not found or not allowed.'));
+    $form_state->setRebuild();
+    return;
+  }
+  try {
+    /** @var \Drupal\geofile_field\Service\GeofileImporter $importer */
+    $importer = \Drupal::service('geofile_field.importer');
+    $result = $importer->importAll($file, $kind);
+  }
+  catch (\Exception $e) {
+    $messenger->addError(t('Import failed: @msg', ['@msg' => $e->getMessage()]));
+    $form_state->setRebuild();
+    return;
+  }
+  $file->setPermanent();
+  $file->save();
+
+  $existing = [];
+  foreach ($node->get('field_geofile_traces') as $item) {
+    $existing[(int) ($item->target_id ?? 0)] = TRUE;
+  }
+  $added = 0;
+  foreach ($result['trace_ids'] ?? [] as $tid) {
+    if (!isset($existing[(int) $tid])) {
+      $node->get('field_geofile_traces')->appendItem(['target_id' => (int) $tid]);
+      $added++;
+    }
+  }
+  if (isset($form['geofile_import']['file'])) {
+    $form_state->setValueForElement($form['geofile_import']['file'], []);
+  }
+  $already[] = $fid;
+  $form_state->set('geofile_field_inline_imported_fids', $already);
+
+  // Drop stale widget input so the rebuilt form shows the newly attached
+  // traces (ticked) from the updated node entity. Also refresh optional
+  // dependent per-map settings fields (e.g. Leaflet label overrides).
+  $refresh = ['field_geofile_traces'];
+  if ($node->hasField('field_leaflet_settings') && isset($form['field_leaflet_settings'])) {
+    $refresh[] = 'field_leaflet_settings';
+  }
+  $input = $form_state->getUserInput();
+  foreach ($refresh as $fieldName) {
+    unset($input[$fieldName]);
+    if ($form_state->hasValue($fieldName)) {
+      $form_state->unsetValue($fieldName);
+    }
+  }
+  $form_state->setUserInput($input);
+  $form_state->setRebuild();
+  $messenger->addStatus(t('@n trace(s) imported and attached to the map (@s skipped without geometry). Save the map to keep the attachment.', [
+    '@n' => $added,
+    '@s' => (int) ($result['skipped'] ?? 0),
+  ]));
 }

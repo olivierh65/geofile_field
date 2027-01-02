@@ -114,8 +114,8 @@ class GeoJsonImportForm extends FormBase {
       '#description' => $this->t('FeatureCollection (.geojson) or vector GeoPackage (.gpkg, converted to GeoJSON on the fly), up to 50 MB. Parsed in streaming mode.'),
       '#upload_location' => 'public://geofile/',
       '#upload_validators' => [
-        'file_validate_extensions' => ['geojson gpkg'],
-        'file_validate_size' => [50 * 1024 * 1024],
+        'FileExtension' => ['extensions' => 'geojson gpkg'],
+        'FileSizeLimit' => ['fileLimit' => 50 * 1024 * 1024],
       ],
       '#accept' => '.geojson,.gpkg',
       '#required' => TRUE,

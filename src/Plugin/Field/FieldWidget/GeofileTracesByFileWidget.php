@@ -11,6 +11,11 @@ use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Field\WidgetBase;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\StringTranslation\TranslatableMarkup;
+use Drupal\Core\Url;
+use Drupal\file\Entity\File;
+use Drupal\geofile_field\Service\GeofileImporter;
+use Drupal\Component\Utility\Html;
+use Drupal\Component\Utility\NestedArray;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
 /**
@@ -35,6 +40,14 @@ class GeofileTracesByFileWidget extends WidgetBase {
    * Maximum attributes shown per trace before collapsing the remainder.
    */
   private const MAX_ATTRS = 12;
+
+  /**
+   * Pickers option value for the "no source file" group (fid 0).
+   *
+   * Avoids the numeric "0" option value, which Form API select handling
+   * treats as empty alongside #empty_value ''.
+   */
+  private const NO_SOURCE_VALUE = 'no-source';
 
   public function __construct(
     $plugin_id,
@@ -120,11 +133,16 @@ class GeofileTracesByFileWidget extends WidgetBase {
       return $element;
     }
 
+    $fieldName = $this->fieldDefinition->getName();
+    $wrapperId = Html::getId('geofile-traces-' . $fieldName);
+
     $element += [
       '#type' => 'container',
       '#tree' => TRUE,
       '#attributes' => ['class' => ['geofile-traces-by-file']],
       '#attached' => ['library' => ['geofile_field/traces_by_file']],
+      '#prefix' => '<div id="' . $wrapperId . '">',
+      '#suffix' => '</div>',
     ];
 
     $selected = [];
@@ -134,12 +152,15 @@ class GeofileTracesByFileWidget extends WidgetBase {
       }
     }
 
-    $grouped = $this->loadTracesGroupedByFile(array_keys($selected));
+    // Files explicitly picked in this form session (AJAX add-file flow).
+    // The initial display is strictly limited to files of traces already
+    // attached to the entity: a brand new node shows an empty list.
+    $addedFids = $this->getAddedFileIds($form_state, $fieldName);
+    $grouped = $this->loadTracesGroupedByFile(array_keys($selected), $addedFids);
     if ($grouped === []) {
       $element['empty'] = [
-        '#markup' => $this->t('No trace imported yet. Import a GeoJSON file first.'),
+        '#markup' => '<p>' . $this->t('No trace attached to this map yet. Add an existing source file or import a GeoJSON / GeoPackage file below.') . '</p>',
       ];
-      return $element;
     }
 
     $showAttributes = (bool) $this->getSetting('show_attributes');
@@ -177,7 +198,197 @@ class GeofileTracesByFileWidget extends WidgetBase {
       $element[$detailsKey]['#open'] = FALSE;
     }
 
+    // Source file picker: lets the editor pull in the traces of an
+    // existing import file, shown unchecked so they can cherry-pick.
+    $options = $this->buildFileOptions();
+    $element['file_picker'] = [
+      '#type' => 'container',
+      '#tree' => TRUE,
+      '#weight' => 100,
+      '#attributes' => ['class' => ['geofile-file-picker']],
+    ];
+    if ($options === []) {
+      $element['file_picker']['empty'] = [
+        '#markup' => '<p>' . $this->t('No source file available in the library yet.') . '</p>',
+      ];
+    }
+    else {
+      $element['file_picker']['fid'] = [
+        '#type' => 'select',
+        '#title' => $this->t('Add traces from an existing source file'),
+        '#options' => $options,
+        '#empty_option' => $this->t('- Select a source file -'),
+        '#empty_value' => '',
+        '#default_value' => '',
+      ];
+      $element['file_picker']['add'] = [
+        '#type' => 'submit',
+        '#value' => $this->t('Add file'),
+        '#button_type' => 'secondary',
+        '#limit_validation_errors' => [],
+        '#submit' => [[static::class, 'addFileSubmit']],
+        '#ajax' => [
+          'callback' => [static::class, 'refreshWidget'],
+          'wrapper' => $wrapperId,
+        ],
+        '#geofile_field' => $fieldName,
+      ];
+    }
+    if (\Drupal::currentUser()->hasPermission('add geofile traces')) {
+      $element['import_link'] = [
+        '#type' => 'link',
+        '#title' => $this->t('Import a GeoJSON / GeoPackage file'),
+        '#url' => Url::fromRoute('geofile_field.import'),
+        '#attributes' => ['class' => ['button', 'button--small']],
+        '#weight' => 101,
+      ];
+    }
+
     return $element;
+  }
+
+  /**
+   * Returns the source file IDs added via the picker during this form.
+   *
+   * @return int[]
+   *   Source file IDs (0 = traces without source file).
+   */
+  protected function getAddedFileIds(FormStateInterface $form_state, string $fieldName): array {
+    $added = $form_state->get('geofile_added_files_' . $fieldName);
+    if (!is_array($added)) {
+      return [];
+    }
+    return array_values(array_unique(array_map('intval', $added)));
+  }
+
+  /**
+   * Submit handler for the "Add file" picker button (AJAX rebuild).
+   *
+   * @param array $form
+   *   The node form.
+   * @param \Drupal\Core\Form\FormStateInterface $form_state
+   *   The form state.
+   */
+  public static function addFileSubmit(array &$form, FormStateInterface $form_state): void {
+    $trigger = $form_state->getTriggeringElement();
+    $fieldName = $trigger['#geofile_field'] ?? NULL;
+    if (!is_string($fieldName) || $fieldName === '') {
+      return;
+    }
+    $values = $form_state->getValue($fieldName, []);
+    $picker = is_array($values) ? ($values['file_picker'] ?? []) : [];
+    $raw = is_array($picker) ? ($picker['fid'] ?? '') : '';
+    if ($raw === '' || $raw === NULL) {
+      // Fallback to raw user input: select values equal to "0" may be
+      // dropped from processed values by Form API empty handling.
+      $input = $form_state->getUserInput();
+      $raw = $input[$fieldName]['file_picker']['fid'] ?? '';
+    }
+    if ($raw === '' || $raw === NULL) {
+      return;
+    }
+    $fid = $raw === self::NO_SOURCE_VALUE ? 0 : (int) $raw;
+    if ($fid > 0) {
+      $file = \Drupal::entityTypeManager()->getStorage('file')->load($fid);
+      if (!GeofileImporter::isAllowedSourceFile($file)) {
+        return;
+      }
+    }
+    $added = $form_state->get('geofile_added_files_' . $fieldName);
+    if (!is_array($added)) {
+      $added = [];
+    }
+    $added = array_values(array_unique(array_map('intval', $added)));
+    if (!in_array($fid, $added, TRUE)) {
+      $added[] = $fid;
+    }
+    $form_state->set('geofile_added_files_' . $fieldName, $added);
+    // Reset the select to its placeholder for the rebuilt form.
+    if ($form_state->hasValue($fieldName)) {
+      $values = $form_state->getValue($fieldName);
+      if (is_array($values)) {
+        $values['file_picker']['fid'] = '';
+        $form_state->setValue($fieldName, $values);
+      }
+    }
+    $form_state->setRebuild(TRUE);
+  }
+
+  /**
+   * AJAX callback: returns the rebuilt widget to replace the wrapper.
+   *
+   * @param array $form
+   *   The node form.
+   * @param \Drupal\Core\Form\FormStateInterface $form_state
+   *   The form state.
+   *
+   * @return array
+   *   The widget form element.
+   */
+  public static function refreshWidget(array &$form, FormStateInterface $form_state): array {
+    $trigger = $form_state->getTriggeringElement();
+    $parents = $trigger['#parents'] ?? [];
+    if (!is_array($parents) || $parents === []) {
+      return [];
+    }
+    // Button parents = [..., field_name, 'file_picker', 'add'].
+    $widgetParents = array_slice($parents, 0, -2);
+    return NestedArray::getValue($form, $widgetParents) ?? [];
+  }
+
+  /**
+   * Builds the picker options: source files with viewable traces.
+   *
+   * Only allowed archive files (public://geofile/*.geojson|gpkg) having
+   * at least one viewable trace are offered, plus a "no source file"
+   * entry when some traces lack a source archive.
+   *
+   * @return array<int|string, string>
+   *   Labels keyed by source file ID (0 = no source file).
+   */
+  protected function buildFileOptions(): array {
+    $storage = $this->entityTypeManager->getStorage('geofile_trace');
+    $fileStorage = $this->entityTypeManager->getStorage('file');
+    $fileIds = $fileStorage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('uri', GeofileImporter::SOURCE_DIRECTORY . '%', 'LIKE')
+      ->sort('filename', 'ASC')
+      ->execute();
+    $options = [];
+    if ($fileIds !== []) {
+      $files = $fileStorage->loadMultiple($fileIds);
+      $labels = [];
+      foreach ($files as $fid => $file) {
+        if (!$file instanceof File || !GeofileImporter::isAllowedSourceFile($file)) {
+          continue;
+        }
+        $labels[(int) $fid] = $file->getFilename();
+      }
+      natcasesort($labels);
+      foreach ($labels as $fid => $filename) {
+        $count = (int) $storage->getQuery()
+          ->accessCheck(TRUE)
+          ->condition('source_file', $fid)
+          ->count()
+          ->execute();
+        if ($count > 0) {
+          $options[$fid] = $this->t('@file (@count)', ['@file' => $filename, '@count' => $count]);
+        }
+      }
+    }
+    // Traces without any source file (hand-drawn or orphaned).
+    $noSource = $this->countIds($this->loadIdsForFile(0, $storage));
+    if ($noSource > 0) {
+      $options[self::NO_SOURCE_VALUE] = $this->t('No source file (@count)', ['@count' => $noSource]);
+    }
+    return $options;
+  }
+
+  /**
+   * Counts a list of trace IDs.
+   */
+  protected function countIds(array $ids): int {
+    return count($ids);
   }
 
   /**
@@ -190,6 +401,8 @@ class GeofileTracesByFileWidget extends WidgetBase {
   public function massageFormValues(array $values, array $form, FormStateInterface $form_state): array {
     $selected = [];
     $this->collectChecked($values, $selected);
+    // Drop the picker-only form state once the entity is submitted.
+    $form_state->set('geofile_added_files_' . $this->fieldDefinition->getName(), []);
     $result = [];
     foreach (array_keys($selected) as $tid) {
       $result[] = ['target_id' => $tid];
@@ -217,61 +430,80 @@ class GeofileTracesByFileWidget extends WidgetBase {
   }
 
   /**
-   * Loads all viewable traces, grouped by source file.
+   * Loads traces grouped by source file for the files in scope.
    *
-   * @param int[] $forceIds
-   *   Trace IDs to include even if not viewable (already attached traces
-   *   must stay manageable).
+   * Scope = source files of the already attached traces ($selectedIds)
+   * plus files explicitly added via the picker ($addedFids). Nothing
+   * else is listed, so a new node renders an empty group list.
+   *
+   * @param int[] $selectedIds
+   *   Trace IDs currently attached to the entity (or checked in form).
+   * @param int[] $addedFids
+   *   Source file IDs added through the picker during this form session.
    *
    * @return array<int, array{fid: int, filename: string, traces: object[]}>
    *   Groups keyed by source file ID (0 = no file), each with filename and
    *   trace entities ordered by label.
    */
-  protected function loadTracesGroupedByFile(array $forceIds): array {
+  protected function loadTracesGroupedByFile(array $selectedIds, array $addedFids = []): array {
     $storage = $this->entityTypeManager->getStorage('geofile_trace');
-    $ids = $storage->getQuery()
-      ->accessCheck(TRUE)
-      ->sort('id', 'ASC')
-      ->execute();
-    $ids = array_map('intval', array_values($ids));
-    foreach ($forceIds as $tid) {
-      if (!in_array($tid, $ids, TRUE)) {
-        $ids[] = $tid;
+    $selectedIds = array_values(array_unique(array_map('intval', $selectedIds)));
+    $addedFids = array_values(array_unique(array_map('intval', $addedFids)));
+    if ($selectedIds === [] && $addedFids === []) {
+      return [];
+    }
+
+    // Source files of the attached traces join the scope (so the editor
+    // can also pick other traces of the same file).
+    $wantedFids = array_fill_keys($addedFids, TRUE);
+    $selectedTraces = $selectedIds !== [] ? $storage->loadMultiple($selectedIds) : [];
+    foreach ($selectedTraces as $trace) {
+      $wantedFids[(int) ($trace->get('source_file')->target_id ?? 0)] = TRUE;
+    }
+
+    $ids = array_fill_keys($selectedIds, TRUE);
+    foreach (array_keys($wantedFids) as $fid) {
+      foreach ($this->loadIdsForFile((int) $fid, $storage) as $tid) {
+        $ids[(int) $tid] = TRUE;
       }
     }
     if ($ids === []) {
       return [];
     }
+    ksort($ids);
     /** @var \Drupal\geofile_field\Entity\GeofileTrace[] $traces */
-    $traces = $storage->loadMultiple($ids);
+    $traces = $storage->loadMultiple(array_keys($ids));
 
     $fileIds = [];
     foreach ($traces as $trace) {
       $fid = (int) ($trace->get('source_file')->target_id ?? 0);
-      $fileIds[$fid] = $fid;
-    }
-    unset($fileIds[0]);
-    $filenames = [];
-    if ($fileIds !== []) {
-      foreach ($this->entityTypeManager->getStorage('file')->loadMultiple($fileIds) as $fid => $file) {
-        $filenames[(int) $fid] = $file->getFilename();
+      if ($fid > 0) {
+        $fileIds[$fid] = $fid;
       }
     }
+    $fileEntities = $fileIds !== [] ? $this->entityTypeManager->getStorage('file')->loadMultiple($fileIds) : [];
 
     $groups = [];
     foreach ($traces as $trace) {
       $fid = (int) ($trace->get('source_file')->target_id ?? 0);
-      $groups[$fid]['fid'] = $fid;
-      $groups[$fid]['filename'] = $filenames[$fid] ?? $this->t('No source file')->render();
+      if (!isset($groups[$fid])) {
+        $file = $fileEntities[$fid] ?? NULL;
+        $allowed = $file instanceof File && GeofileImporter::isAllowedSourceFile($file);
+        $groups[$fid] = [
+          'fid' => $fid,
+          'filename' => $this->resolveFilename($fid, $fileEntities),
+          'missing' => $fid > 0 && !$allowed,
+          'traces' => [],
+        ];
+      }
       $groups[$fid]['traces'][] = $trace;
     }
-    // Files alphabetically (unknown file last), traces by label.
+    // Allowed source files alphabetically; missing files and no-source last.
     uasort($groups, static function (array $a, array $b): int {
-      if ($a['fid'] === 0) {
-        return 1;
-      }
-      if ($b['fid'] === 0) {
-        return -1;
+      $rank = static fn(array $g): int => $g['fid'] === 0 ? 2 : ($g['missing'] ?? FALSE ? 1 : 0);
+      $cmp = $rank($a) <=> $rank($b);
+      if ($cmp !== 0) {
+        return $cmp;
       }
       return strnatcasecmp((string) $a['filename'], (string) $b['filename']);
     });
@@ -283,6 +515,64 @@ class GeofileTracesByFileWidget extends WidgetBase {
     }
     unset($group);
     return $groups;
+  }
+
+  /**
+   * Resolves the human label of a source file group.
+   *
+   * Only allowed archive files show their filename; dangling references
+   * (e.g. IDs reused by unrelated files like thumbnails) are reported as
+   * missing instead of exposing an unrelated filename.
+   *
+   * @param int $fid
+   *   Source file ID (0 = no source file).
+   * @param array $fileEntities
+   *   Loaded file entities keyed by ID.
+   */
+  protected function resolveFilename(int $fid, array $fileEntities): string {
+    if ($fid === 0) {
+      return (string) $this->t('No source file');
+    }
+    $file = $fileEntities[$fid] ?? NULL;
+    if ($file instanceof File && GeofileImporter::isAllowedSourceFile($file)) {
+      return $file->getFilename();
+    }
+    return (string) $this->t('Source file missing (#@fid)', ['@fid' => $fid]);
+  }
+
+  /**
+   * Returns the viewable trace IDs attached to a source file.
+   *
+   * @param int $fid
+   *   Source file ID (0 = traces without source file).
+   * @param \Drupal\Core\Entity\EntityStorageInterface $storage
+   *   Geofile trace storage.
+   *
+   * @return int[]
+   *   Trace IDs.
+   */
+  protected function loadIdsForFile(int $fid, $storage): array {
+    $ids = [];
+    if ($fid > 0) {
+      $ids = $storage->getQuery()
+        ->accessCheck(TRUE)
+        ->condition('source_file', $fid)
+        ->execute();
+    }
+    else {
+      // Empty entity_reference target is stored as NULL or 0 depending
+      // on the field schema history: query both.
+      $ids = $storage->getQuery()
+        ->accessCheck(TRUE)
+        ->condition('source_file', 0)
+        ->execute();
+      $notExists = $storage->getQuery()
+        ->accessCheck(TRUE)
+        ->notExists('source_file')
+        ->execute();
+      $ids += $notExists;
+    }
+    return array_map('intval', array_values($ids));
   }
 
   /**
